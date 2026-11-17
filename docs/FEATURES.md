@@ -24,14 +24,14 @@
 | VDI | ✅ | **[*]** | `vdisk.Vdi` |
 | ISO 9660 | ✅ | **[*]** | `iso.Iso9660`（PVD/SVD/Joliet/Rock Ridge NM，合成镜像已测） |
 | UDF 1.02–2.01 | ✅ | **[*]** | `udf`（VRS / AVDP 双锚点 / PVD·PD·LVD / FSD / FE / FID，short_ad·long_ad·embedded） |
-| AD1（FTK 逻辑镜像） | ✅ | **[~]** | `ad1`（段发现/头/块解压/目录树；ADCRYPT 未实现） |
+| AD1（FTK 逻辑镜像） | ✅ | **[~]** | **【加密算法未公开】** `ad1` 的明文路径（段发现/头/块解压/目录树）已完备；**ADCRYPT 加密体未解**——AccessData 私有方案，无公开算法描述，也没有样本可比对 |
 | DMG（Apple） | ✅ | **[*]** | `dmg`（koly/plist/mish/zlib/bzip2/LZMA；ADC·LZFSE 未实现） |
 | Parallels PHDI | ✅ | **[*]** | `containers`（BAT 稀疏读，未分配块返回零） |
-| DiskGenius PMFX | ✅ | **[~]** | `containers`：**只识别**，无公开规范，不解析字段 |
-| 雷电模拟器 LDBK | ✅ | **[~]** | `containers`：**只识别**，无公开规范，不解析字段 |
+| DiskGenius PMFX | ✅ | **[~]** | **【格式未公开】** `containers` 只做魔数识别、不解析字段；DiskGenius 未公布该容器格式 |
+| 雷电模拟器 LDBK | ✅ | **[~]** | **【格式未公开】** `containers` 只做魔数识别、不解析字段；雷电模拟器未公布该格式 |
 | 光盘 BIN / CUE | ✅ | **[*]** | `bincue`（8 种扇区模式、多轨多文件、CCD/MDS 头部、SUB Q 通道） |
-| 小米 HDR1 | ✅ | **[~]** | `containers`：**只识别**，无公开规范，不解析字段 |
-| Buffalo ENC / TRX | ✅ | **[~]** | `containers`（DNI 全字段；ENC 加密体不解密） |
+| 小米 HDR1 | ✅ | **[~]** | **【格式未公开】** `containers` 只做魔数识别、不解析字段；小米未公布该固件容器格式 |
+| Buffalo ENC / TRX | ✅ | **[~]** | **【加密算法未公开】** TRX/DNI 全字段已解析；**ENC 加密体不解密**——Buffalo 私有方案，无公开算法 |
 | TP-Link SafeLoader | ✅ | **[*]** | `containers`（512 B 头，0xA5/0x55AA 双重确认，按 ofs 切段） |
 | U-Boot legacy uImage | ✅ | **[*]** | `containers`（64 B 头 + hcrc/dcrc + gzip/bzip2/lzma） |
 | Netgear CHK | ✅ | **[*]** | `containers`（40 B 头 + board_id + 区域/版本 + CRC） |
@@ -73,7 +73,7 @@
 |---|:---:|:---:|---|
 | NTFS | ✅ | **[*]** | `ntfs`（含 `iter_mft`、ADS） |
 | ext2/3/4 | ✅ | **[*]** | `ext4`（注意没有 `read_file`，用 `read_data`） |
-| FAT12/16/32 | ✅ | **[~]** | `fat`（合成 FAT16 已测，真实卷待验） |
+| FAT12/16/32 | ✅ | **[~]** | **【缺真实样本】** `fat` 的合成 FAT16 已测；**FAT12 / FAT32 与真实卷未验证**——代码路径都在，只差真实镜像对照 |
 | exFAT | ✅ | **[*]** | `exfat`（VBR/簇堆/0x85-0xC0-0xC1 目录项，合成镜像已测） |
 | APFS | ✅ | **[*]** | `ext/apfs_fs.py` + `apfs_map.py`（自建 omap 翻译） |
 | HFS | ✅ | **[*]** | `hfs`（MDB 解析 + 经典 HFS Catalog B 树遍历与读写；超过 3 个 extent 的 Catalog 溢出部分不跟进） |
@@ -114,7 +114,7 @@
 | 类型 | LovelyCarve | ESK | 模块 / 说明 |
 |---|:---:|:---:|---|
 | LUKS1 / LUKS2 | ✅ | **[*]** | `luks`（头解析 + 口令解锁：LUKS1 PBKDF2+AFmerge+mk_digest、LUKS2 pbkdf2 keyslot；Argon2 与非 AES 抛 NotImplementedError；无真实镜像验证） |
-| BitLocker | ✅ | **[~]** | `bitlocker`（恢复密码 + .BEK 启动密钥解锁、XTS/CBC/diffuser）+ `tpmseal`（TPM 保护者 / PCR 策略结构解析与「能否离线解开」判定；**TPM 解封无解，不做**） |
+| BitLocker | ✅ | **[~]** | **【密码学无解】** `bitlocker` 的恢复密码 / .BEK / clear key 三条离线路径可用，XTS/CBC/diffuser 已实现；`tpmseal` 能解析 TPM 保护者与 PCR 策略并判定「能否离线解开」。**TPM 解封在数学上无解**（VMK 由 SRK 之下的 storage key 封装，SRK 私钥由芯片 Storage Primary Seed 派生且永不出芯片），**不是实现缺失** |
 | VeraCrypt | ✅ | **[*]** | `veracrypt`（AES-XTS + 多 PRF + PIM；whirlpool/stribog/Serpent/Twofish/Argon2id 抛 NotImplementedError，无真实卷验证） |
 | FileVault 2 | ✅ | **[*]** | `filevault2`（AES-KW 按 RFC 3394 官方向量验证 + XTS + 密钥链；加密上下文定位为启发式，无真实镜像验证） |
 | Windows EFS | ✅ | **[*]** | `efs`（$EFS 属性/凭据/密钥信息解析；**FEK 为 RSA 加密，decrypt_file() 抛 NotImplementedError**） |
@@ -165,6 +165,31 @@
 | **LPP v2 插件系统** | 需要宿主进程隔离与 C ABI，超出纯 Python 库的边界；ESK 用「模块 + 函数」替代 |
 | **Dokany 只读挂载** | Windows 驱动级依赖，与"零依赖起步"冲突；需要时用 7-Zip / Arsenal Image Mounter |
 | **写回 / 取证镜像制作** | ESK 设计上只读 |
+
+---
+
+## 八点五、剩余未完成项的性质分类
+
+表里还垫着的半覆盖项，性质并不相同。分成四类，**好让人一眼看出哪些是等样本、
+哪些是等规范、哪些是永远不会做的**：
+
+| 分类 | 含义 | 能不能做 |
+|---|---|---|
+| **【缺真实样本】** | 代码路径已完备，只是没有真实镜像对照验证 | **能**——拿到样本就能验 |
+| **【格式未公开】** | 厂商没公布格式，只做到魔数识别 | 多半不能——除非有人逆向公布 |
+| **【加密算法未公开】** | 私有加密方案，无公开算法描述 | 不能——除非拿到密钥或算法 |
+| **【密码学无解】** | 已在数学上不可解，不是实现问题 | **永远不能**——不要再试 |
+
+当前分布：
+
+- **【缺真实样本】** 1 项：FAT12 / FAT32 与真实卷
+- **【格式未公开】** 3 项：DiskGenius PMFX、雷电模拟器 LDBK、小米 HDR1
+- **【加密算法未公开】** 2 项：AD1 的 ADCRYPT、Buffalo 的 ENC
+- **【密码学无解】** 1 项：BitLocker 的 TPM 解封
+
+这样标注的意义在于：**【密码学无解】那项不该再有人试着“补”它**，而
+**【缺真实样本】那项随时可以推进**。纯粹的空白项只剩「插件系统
+（LPP v2）」，它原本就标为不做（理由见上一节）。
 
 ---
 
