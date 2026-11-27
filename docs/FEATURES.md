@@ -135,7 +135,8 @@
 | 校验 MD5/SHA-1/SHA-256/SM3 | ✅ | **[*]** | `hashcalc` |
 | E01 采集哈希核对 | ✅ | **[*]** | `hashcalc.verify_ewf_hash` |
 | 全局搜索（多编码/正则/未分配） | ✅ | **[*]** | `search` |
-| 时间线（+ USN 日志） | ✅ | **[*]** | `timeline`（6 种换算 + CSV/JSONL/SQLite 导出；USN/EVTX 需先由别的模块解析） |
+| 时间线（+ USN 日志） | ✅ | **[*]** | `timeline`（**七种纪元**：FILETIME / Unix(s·ms·us·ns) / HFS 1904 / Cocoa 2001 / Chrome 微秒 / ISO / FAT 1980；本地时间无时区时**不静默**，在 `tz_note` 里写明；dedup / gaps / bursts / filter / CSV(带BOM) / JSON；自检 92 项） |
+| 镜像自动识别 | ✅ | **[*]** | `autodetect`（内置特征表探测 50+ 格式，给出建议模块；**只探测不解析**，zip/docx 等歧义魔数标 medium；`open_any()` 用 importlib 动态打开并给出失败原因） |
 | 文件恢复（删除记录 + 重建分区） | ✅ | **[*]** | `fat.deleted` / `ntfs` 删除项 + `partrecover`（MBR/EBR/GPT 解析、特征扫描恢复、分区表重建 + 自校验；**EBR 链只解析不重建**，4K 原生扇区不处理） |
 | 文件雕刻（14 种） | ✅ | **[*]** | `carve`（**16 种**，多 2 种） |
 | 插件系统（LPP v2） | ✅ | `[ ]` | `[-]` 不做，见文末 |

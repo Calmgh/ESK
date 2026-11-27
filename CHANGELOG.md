@@ -3,6 +3,54 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.7.16] - 2026-11-27
+
+### 新增 / 重写
+
+- **`mkit/autodetect.py`**（新增，1067 行）—— 镜像自动识别入口
+  - 内置特征表探测 **50+ 格式**（镜像容器 / 文件系统 / 归档 / 固件 / 模型文件），
+    按 confidence 分 high / medium / low 三级
+  - **只探测不解析**：探测函数自己读字节判断，不 import 重模块（自检断言
+    `sys.modules` 里不出现 `mkit.ntfs` 等，除非调用了 `open_any()`）
+  - 歧义魔数如实降级：`zip` 与 docx/apk 同魔数 → 标 `medium` 并在 note 里说明
+  - `open_any()` 用 `importlib` 动态打开识别到的模块；失败时抛出**带原因**的异常，
+    不静默返回 None
+  - `describe()` 容错总入口，对空 / 全零 / 过短 / 全 0xFF / 随机都不抛
+  - 自检全部通过
+
+- **`mkit/timeline.py`**（**重写**，1454 → 1817 行，自检 **92 条断言**）
+
+  这是**替换**了 v1.5.0 引入的那一版，旧版仍可从 git 取回
+  （`git checkout 72ffc8c -- mkit/timeline.py`）。两版自检都 exit 0，
+  新版是 API 超集，多出：`from_cocoa` / `from_chrome` / `TimelineEvent` /
+  `describe` / `merge` / `bursts` / `to_json` / `filter` / `gaps` /
+  `to_filetime` / `to_unix` / `extend_raw` / `notes()` 通道。
+
+  核心价值在**时间语义**，不是排序：
+  - 七种纪元换算，全部返回 tz-aware UTC 或 `None`：
+    FILETIME（1601 起 100ns）、Unix（s/ms/us/ns）、HFS（**1904** 起秒）、
+    Cocoa（2001 起秒）、Chrome/WebKit（1601 起**微秒**）、ISO 字符串、FAT（1980 基准，
+    秒字段 2 秒粒度，位域 `date<<16|time`）
+  - **FAT / HFS 的本地时间没有时区**：这是取证最容易错的地方。不给 `fat_tz` 就按
+    UTC 处理，并且**每条事件的 `tz_note` 写明**「FAT 本地时间按 UTC 处理（未指定
+    时区）」；给了时区则写「本地时间按 UTC+08:00 解释」。**绝不静默纠正**
+  - 边界校验：负数 / 溢出 / 明显不可能的年份 → 返回 `None` 并记 note，不抛
+  - 明确不做：缺失时间推断/插值（取证上等于造假）；流式外部排序（全内存，百万级
+    以内，更大请分片后 `merge()`）；内置历史时区库（零依赖，靠系统 tzdata）
+  - 已知硬限制写进自检断言：FILETIME 的 100ns 低位会被 Python `datetime`
+    （微秒精度）截断，本模块**不静默补偿**，原值完整留在 `Event["raw_time"]`
+
+### 与 LovelyCarve 对照后补的两块
+
+本轮新增/重写的这两项，正是对照 LovelyCarve 最新版（AGPL-3.0，Rust + Tauri 桌面端）
+之后确认 ESK 明显偏弱的环节：
+
+- LovelyCarve 的时间线**自承「文件时间线目前只投影修改时间」**；ESK 这一版把
+  created / modified / accessed / changed 四类与七种纪元都覆盖了，且对无时区的
+  本地时间明确标注
+- LovelyCarve 有统一的格式识别（Google Magika 等）；ESK 此前没有统一入口，
+  拿到未知镜像只能靠人猜模块名
+
 ## [1.7.15] - 2026-11-17
 
 ### 文档：给剩余未完成项标注失败性质

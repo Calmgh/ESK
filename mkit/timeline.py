@@ -1,1454 +1,1817 @@
-# ============================================================
-#  ESK  ·  Calmgh06
-#  Electronic Software Kit  |  EWF / NTFS / ext4 / APFS / VMDK / LVM2 / RAID5
-# ============================================================
-"""统一时间线聚合 —— 跨模块 / 跨平台事件归并
+# -*- coding: utf-8 -*-
+"""mkit.timeline —— 取证时间线聚合（汇聚层 / aggregation layer）。
 
-对应 LovelyCarve 的「时间线」能力：把 NTFS / FAT / exFAT / HFS / XFS / ext4
-的目录项时间、注册表键的 LastWriteTime、以及外部 CSV / JSON 里的痕迹，
-统一成一条按时间排序的事件流，并能导出成证据报表。
+定位
+====
+本模块**不解析任何磁盘结构**。ESK 的 ntfs / usn / fat / ext4 / xfs / hfs / apfs /
+sqlite 等模块已经能产出"带时间戳的结构化记录"，但项目缺一个统一的时间线视图
+（见 docs/FEATURES.md「九、推进顺序（按性价比）」第 4 项：时间线聚合
+（$STANDARD_INFORMATION / $FILE_NAME / USN / 各平台））。本模块就是那一层：
 
-只依赖可读对象 fs.read(offset, size) / fs.size（以及可选 fs.walk()），不依赖第三方库。
+    1. 把不同来源的事件归一化成统一结构 TimelineEvent（dict）
+    2. 统一时区 / 纪元换算（取证最容易出错的地方，也是本模块的核心价值）
+    3. 排序、去重、按时间窗过滤
+    4. 导出 CSV / JSON
 
-已实现：
-    · 6 种时间戳换算
-        - Unix 秒（1970-01-01 UTC）
-        - Windows FILETIME（1601-01-01，100ns）
-        - HFS / Mac 纪元（1904-01-01）
-        - APFS 纳秒（1970-01-01，ns）
-        - FAT / exFAT DOS 日期时间（1980 基准，2 秒精度，无时区 → 标 tz_assumed）
-        - ext4（Unix 秒 + 纳秒扩展）
-    · 时区偏移归一：给定 tz_offset_hours 时把墙钟时间折算成 UTC
-    · Event 事件对象 + Timeline 聚合器
-    · 适配器（各自独立可用）
-        - from_fs(fs, kinds=None)    任意带 walk() 的文件系统对象
-        - from_regf(hive, ...)       注册表 hive 的 nk LastWriteTime
-        - from_csv(path, ...)        已有 CSV 导入（列名可配置）
-        - from_json(path, ...)       JSON 行 / JSON 数组导入
-    · 排序、去重（(ts, source, path, action) 相同视为重复，保留第一条）
-    · filter / stats / heatmap / gaps
-    · 导出 CSV（utf-8-sig，Excel 打开中文不乱码）/ JSONL / SQLite（建表 + 索引）
+统一事件结构（TimelineEvent，普通 dict，便于直接 json/csv）
+=========================================================
+    {
+        "timestamp": datetime  # 一律 tz-aware，UTC
+        "raw_time":  原始数值  # 例：FILETIME 计数 / Unix 秒 / ISO 原文
+        "source":    "ntfs:$STANDARD_INFORMATION" | "ntfs:$FILE_NAME" | "usn" |
+                     "fat" | "ext4" | "xfs" | "hfs" | "apfs" | "sqlite" | "未知"
+        "kind":      "created" | "modified" | "accessed" | "changed" |
+                     "renamed" | "deleted" | "usn" | "other"
+        "path":      路径（可为 None）
+        "inode":     inode 号（可为 None）
+        "detail":    其余字段 dict（永不丢字段，只搬运）
+        "tz_note":   时区推断说明（None 表示无需说明）
+    }
 
-不实现：
-    · 时间戳缺失的推测（缺失即跳过，不做「推断创建时间」）
-    · 时区历史库（夏令时切换请自己给正确的 tz_offset_hours）
-    · $UsnJrnl / EVTX / APFS 二进制解析（先由 winart / ext 侧模块解析，再喂给本模块）
-    · 流式外部排序（全内存聚合，百万级以内；更大请先按天分片）
+三种时间语义（本模块存在的理由）
+================================
+1) **UTC**（"公认定义"，无需推断）
+   - NTFS FILETIME：1601-01-01 UTC 起的 100ns 计数
+     （Microsoft 明确：FILETIME 为 UTC 的 64 位 100ns 间隔）
+   - USN 记录的 TimeStamp 同为 FILETIME（同上）
+   - ext4 / XFS：Unix 纪元（1970-01-01 UTC）秒；ext4 另有纳秒扩展字段
+     （二者在磁盘上都以 UTC 存放，与挂载时区无关）
+
+2) **本地时间（无时区）**（"推断"，必须由调用方给时区）
+   - FAT / exFAT 的 DOS 日期时间字段：磁盘上只有 year/month/day/hour/min/sec，
+     没有时区信息；它是**写入那一刻的本地墙钟时间**。同一份镜像在不同时区
+     采集，还原出来的 UTC 会不同，因此必须显式指定时区。
+     → 默认走 UTC，并在每条事件写
+       tz_note="FAT 本地时间按 UTC 处理（未指定时区）"（明确标注，绝不静默）
+     → 允许 Timeline(fat_tz="Asia/Shanghai") 之类的 IANA 名，或 "+08:00" /
+       timezone / timedelta 固定偏移
+   - HFS/HFS+：1904-01-01 起的秒，但**语义上是本地时间**（HFS 卷记录的是
+     卷所在机器的本地日期时间），同样不带时区。处理方式与 FAT 一致。
+     注意：早期 macOS 用 +08:05:43 之类的 LMT（地方平太阳时），
+     所以用 IANA 名反算 1904 年的时刻会与 +08:00 相差几分钟，这是正常的。
+
+3) **各平台自己的纪元**（纪元起点是"公认定义"；把某字段映射到某纪元属"推断"）
+   - FILETIME            1601-01-01 起 100ns（Windows / NTFS / USN）
+   - Unix                1970-01-01 起 秒（ext4 / xfs / 多数 *nix stat）
+   - HFS/HFS+            1904-01-01 起 秒（本地时间，无时区）
+   - Cocoa / Core Data   2001-01-01 起 秒（Apple Foundation 的 NSDate 基准）
+   - Chrome / WebKit     1601-01-01 起 微秒（Chromium base::Time 内部表示）
+   - Java/Android        Unix 毫秒（System.currentTimeMillis）
+   - SQLite              列类型无约束，可能是 Unix 秒 / 毫秒 / ISO 字符串
+
+边界与"不静默纠正"
+==================
+所有 from_* 都做边界校验，**失败返回 None 并往 note 通道写一条说明**，
+不猜、不夹取、不把 -1 变成 0：
+    - 负数（FILETIME / Chrome 微秒为无符号语义，负值即无效）
+    - 溢出（timedelta / datetime 装不下）
+    - "明显不可能的年份"：本模块把可接受区间定为 1970 +/- 300 年，
+      即 1670-01-01 .. 2270-12-31（含）。超出即 None + note。
+      → 副作用：**1601-01-01 本身（FILETIME 0）会被判为不可能**，
+        这是按任务书的区间约定实现的，不是 bug；需要 1601 段的时间线
+        请直接用 datetime 传入 add()，或调用方自己换算。
+    - note 通道：模块级 _NOTES 列表，用 notes() / pop_notes() / clear_notes()
+      读取；from_any() 则直接把说明作为返回值第二项给出。
+
+本模块的"推断"清单（如实标注，别当成公认定义）
+============================================
+  * FAT / HFS 的本地时间→UTC 折算：时区由调用方给，不给就按 UTC 并标注。
+    历史时区（夏令时、战时制、LMT）不查库：zoneinfo 只给该 IANA 名的历史规则，
+    若系统缺 tzdata 则退化为"无法解析时区，按 UTC 处理"+ note（不静默）。
+  * HFS/Cocoa 的 DST 歧义：naive 墙钟落在夏令时重叠区间时按 fold=0 取第一个
+    解，并在 note 里写明"可能差 1 小时"。
+  * from_any() 的纪元判定是**量级启发式**（>=1e17 FILETIME，>=1e14 Chrome 微秒，
+    >=1e11 Unix 毫秒，>=1e6 Unix 秒，0 按 Unix 纪元，更小视为不可判定），
+    不是规范；调用方知道来源时应直接调用对应的 from_*。
+  * source="apfs" 的数值默认按 **Unix 纳秒**解释（APFS inode 时间戳的常见实现），
+    但这属推断：不同取证工具导出的 APFS 时间列可能是秒/纳秒/ISO 字符串，
+    不确定时请显式传 datetime 或先自行换算。
+  * kind 归一表里 "ctime" 映射为 changed（Sleuth Kit / mactime 约定：
+    ctime = inode 变更时间）。若上游把 ctime 当创建时间用，请显式传
+    kind="created"，否则语义会错。
+
+显式不做的事（及原因）
+====================
+  * 不解析任何二进制结构（$UsnJrnl、$MFT、superblock、APFS btree）：本模块是
+    汇聚层，解析由各平台模块负责；再解析一遍会导致两套真相。
+  * 不做"缺失时间推断"（例如用相邻事件插值出创建时间）：取证上会造假证据。
+  * 不带 tzdata 历史时区数据库（零第三方依赖；zoneinfo 用系统库，
+    系统没有就降级并标注）。
+  * 不做流式外部排序：全内存聚合，百万级事件内够用；更大请按天/按源分片
+    再 merge()。
+  * 不写 git、不改其他模块、不做 CLI 参数解析（只提供库接口 + __main__ 自检）。
+
+零第三方依赖：只用 datetime / re / json / csv / collections / os / sys /
+tempfile / shutil（后两者仅自检用）与标准库 zoneinfo。
 """
 
+from __future__ import annotations
+
 import csv
-import datetime
 import json
 import os
-import sqlite3
-import struct
+import re
+import sys
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+
+try:  # 标准库；系统缺 tzdata 时 ZoneInfo("Asia/Shanghai") 会抛异常
+    from zoneinfo import ZoneInfo
+except Exception:  # pragma: no cover - 极老解释器
+    ZoneInfo = None
 
 __all__ = [
-    "Event", "Timeline", "EVENT_FIELDS",
-    "UNIX_EPOCH", "FILETIME_EPOCH", "HFS_EPOCH", "FAT_EPOCH",
-    "FILETIME_UNIX_DELTA", "HFS_UNIX_DELTA",
-    "from_unix", "from_filetime", "from_hfs", "from_apfs_ns",
-    "from_fat", "from_ext4", "filetime_from_raw", "parse_dos_string",
-    "coerce_dt",
-    "from_fs", "from_regf", "from_csv", "from_json",
+    "TimelineError",
+    "TimelineEvent",
+    "Timeline",
+    "merge",
+    "describe",
+    "from_filetime",
+    "from_unix",
+    "from_hfs",
+    "from_fat",
+    "from_cocoa",
+    "from_chrome",
+    "from_iso",
+    "from_any",
+    "to_filetime",
+    "to_unix",
+    "normalize_source",
+    "normalize_kind",
+    "notes",
+    "pop_notes",
+    "clear_notes",
+    "UTC",
+    "EPOCH_FILETIME",
+    "EPOCH_UNIX",
+    "EPOCH_HFS",
+    "EPOCH_COCOA",
+    "EPOCH_CHROME",
+    "SOURCE_NAMES",
+    "EVENT_KINDS",
+    "EVENT_FIELDS",
 ]
 
+# ============================================================
+# 常量 / 纪元
+# ============================================================
+
+UTC = timezone.utc
+
+EPOCH_FILETIME = datetime(1601, 1, 1, tzinfo=UTC)   # Windows / NTFS / USN
+EPOCH_UNIX = datetime(1970, 1, 1, tzinfo=UTC)       # ext4 / xfs / *nix stat
+EPOCH_HFS = datetime(1904, 1, 1, tzinfo=UTC)        # HFS/HFS+（语义上是本地时间）
+EPOCH_HFS_NAIVE = datetime(1904, 1, 1)              # 同上，naive 墙钟
+EPOCH_COCOA = datetime(2001, 1, 1, tzinfo=UTC)      # Core Data / NSDate
+EPOCH_CHROME = datetime(1601, 1, 1, tzinfo=UTC)     # Chromium base::Time（微秒）
+EPOCH_FAT_YEAR = 1980                               # FAT DOS 日期时间的年份基准
+
+# "明显不可能的年份"：1970 +/- 300 年。
+PLAUSIBLE_MIN = datetime(1670, 1, 1, tzinfo=UTC)
+PLAUSIBLE_MAX = datetime(2270, 12, 31, 23, 59, 59, tzinfo=UTC)
+
+FAT_DEFAULT_NOTE = "FAT 本地时间按 UTC 处理（未指定时区）"
+HFS_DEFAULT_NOTE = "HFS 本地时间按 UTC 处理（未指定时区）"
+NAIVE_DEFAULT_NOTE = "无时区 naive 时间按 UTC 处理（未指定时区）"
+
+EVENT_FIELDS = ("timestamp", "raw_time", "source", "kind", "path", "inode",
+                "detail", "tz_note")
+
+SOURCE_NAMES = ("ntfs:$STANDARD_INFORMATION", "ntfs:$FILE_NAME", "usn", "fat",
+                "ext4", "xfs", "hfs", "apfs", "sqlite", "未知")
+
+EVENT_KINDS = ("created", "modified", "accessed", "changed", "renamed",
+               "deleted", "usn", "other")
+
+# 事件本体就是 dict；这个别名纯粹为可读性与类型标注。
+TimelineEvent = dict
+
+_UNIX_UNITS = {"s": 1.0, "ms": 1e-3, "us": 1e-6, "ns": 1e-9}
+
+
+class TimelineError(ValueError):
+    """时间线层的显式错误：时间戳无法解析、参数非法等。
+
+    注意：可恢复的"这个值不是合法时间"一律走 None + note 通道，
+    只有调用方用法错误（例如 add() 给了一个彻底无法解析的时间）才抛本异常。
+    """
+
 
 # ============================================================
-# 纪元常量
+# note 通道（from_* 单值函数没有第二位返回值，说明都记到这里）
 # ============================================================
-_UTC = datetime.timezone.utc
 
-UNIX_EPOCH = datetime.datetime(1970, 1, 1, tzinfo=_UTC)
-FILETIME_EPOCH = datetime.datetime(1601, 1, 1, tzinfo=_UTC)
-HFS_EPOCH = datetime.datetime(1904, 1, 1, tzinfo=_UTC)
-FAT_EPOCH = datetime.datetime(1980, 1, 1, tzinfo=_UTC)
+_NOTES = []
+_NOTES_LIMIT = 5000
 
-FILETIME_UNIX_DELTA = 11644473600          # 1601-01-01 到 1970-01-01 的秒数
-HFS_UNIX_DELTA = 2082844800                # 1904-01-01 到 1970-01-01 的秒数
 
-_FILETIME_TICKS = 10 ** 7                  # FILETIME 每秒 1000 万个 100ns
-_NS_PER_SEC = 10 ** 9
+def _append_note(sink, msg):
+    if not msg:
+        return
+    if len(sink) < _NOTES_LIMIT:
+        sink.append(msg)
 
-# 纯数字字符串视为时间戳
-_NUMERIC = "-+0123456789."
 
-# 文本时间戳的常见写法（不含时区的按 UTC 解释）
-_TEXT_FORMATS = (
+def _fail(sink, msg):
+    """记一条失败说明并返回 None —— 所有 from_* 的失败出口。"""
+    _append_note(sink, msg)
+    return None
+
+
+def notes():
+    """返回累计的说明（副本）。"""
+    return list(_NOTES)
+
+
+def pop_notes():
+    """取出并清空累计的说明。"""
+    out = list(_NOTES)
+    del _NOTES[:]
+    return out
+
+
+def clear_notes():
+    del _NOTES[:]
+
+
+# ============================================================
+# 小工具
+# ============================================================
+
+def _as_number(v):
+    """把 int/float/bytes/十进制字符串转成数值；转不动返回 None。"""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float):
+        if v != v or v in (float("inf"), float("-inf")):
+            return None
+        return v
+    if isinstance(v, str):
+        t = v.strip().replace("_", "").replace(",", "").replace(" ", "")
+        if not t:
+            return None
+        try:
+            if t.lower().startswith("0x") or t.lower().startswith("-0x"):
+                return int(t, 16)
+            if re.fullmatch(r"[+-]?\d+", t):
+                return int(t)
+            if re.fullmatch(r"[+-]?(\d+\.\d*|\.\d+|\d+)([eE][+-]?\d+)?", t):
+                return float(t)
+            return None
+        except ValueError:
+            return None
+    if isinstance(v, (bytes, bytearray)):
+        if not v:
+            return None
+        try:
+            return int.from_bytes(bytes(v), "little", signed=False)
+        except Exception:
+            return None
+    return None
+
+
+def _as_utc(dt):
+    """datetime -> tz-aware UTC；naive 视为 UTC；非 datetime 返回 None。"""
+    if not isinstance(dt, datetime):
+        return None
+    try:
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
+    except (OverflowError, ValueError):
+        return None
+
+
+def _finalize(dt, label, sink):
+    """统一出口：换算到 UTC + 可接受年份区间校验。超界返回 None（不纠正）。"""
+    if dt is None:
+        return None
+    try:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        dt = dt.astimezone(UTC)
+    except (OverflowError, ValueError) as exc:
+        return _fail(sink, "%s: 换算到 UTC 失败（%s）" % (label, exc))
+    if dt < PLAUSIBLE_MIN or dt > PLAUSIBLE_MAX:
+        return _fail(
+            sink,
+            "%s: 年份 %d 超出可接受区间 1670-2270，返回 None（不静默纠正）"
+            % (label, dt.year))
+    return dt
+
+
+def _iso(dt):
+    if not isinstance(dt, datetime):
+        return None
+    d = _as_utc(dt)
+    if d is None:
+        return None
+    return d.isoformat().replace("+00:00", "Z")
+
+
+def _freeze(x):
+    """把任意 detail/raw_time 变成可比较、可哈希的稳定字符串。"""
+    try:
+        return json.dumps(x, ensure_ascii=False, sort_keys=True, default=str)
+    except Exception:
+        return repr(x)
+
+
+def _scalar(x):
+    """CSV 单元格用的标量投影。"""
+    if x is None:
+        return ""
+    if isinstance(x, (dict, list, tuple)):
+        try:
+            return json.dumps(x, ensure_ascii=False, sort_keys=True, default=str)
+        except Exception:
+            return repr(x)
+    if isinstance(x, bytes):
+        return x.hex()
+    return str(x)
+
+
+def _as_list(x):
+    if x is None:
+        return []
+    if isinstance(x, str):
+        return [x]
+    if isinstance(x, (list, tuple, set, frozenset)):
+        return list(x)
+    return [x]
+
+
+# ============================================================
+# 时区解析（不接受"悄悄按 UTC 算"却不说）
+# ============================================================
+
+_TZ_OFFSET_RE = re.compile(r"^(?:(?:UTC|GMT)\s*)?([+-])(\d{1,2})(?::?(\d{2}))?$")
+_TZ_MINUTE_RE = re.compile(r"^(?:(?:UTC|GMT)\s*)?([+-])(\d{1,2}):(\d{2})$")
+
+
+def _resolve_tz(tz):
+    """返回 (tzinfo 或 None, 说明文字)。
+
+    支持：None / tzinfo / timedelta / int|float(小时) / "+08:00" / "UTC+8" /
+    IANA 名（"Asia/Shanghai"，依赖系统 tzdata）。
+    无法解析时返回 (None, 说明) —— 调用方按 UTC 处理并把说明写进 tz_note。
+    """
+    if tz is None:
+        return None, ""
+    if isinstance(tz, timezone):
+        return tz, _tz_label(tz)
+    if isinstance(tz, type) and issubclass(tz, timezone):
+        return None, "时区对象不可用：%r" % (tz,)
+    if hasattr(tz, "utcoffset") and hasattr(tz, "tzname"):
+        return tz, _tz_label(tz)
+    if isinstance(tz, timedelta):
+        try:
+            tzi = timezone(tz)
+        except (ValueError, TypeError) as exc:
+            return None, "固定偏移 %r 非法（%s），按 UTC 处理" % (tz, exc)
+        return tzi, _tz_label(tzi)
+    if isinstance(tz, (int, float)) and not isinstance(tz, bool):
+        hours = float(tz)
+        if hours != hours or abs(hours) >= 24:
+            return None, "小时偏移 %r 超出 -24..24，按 UTC 处理" % (tz,)
+        tzi = timezone(timedelta(hours=hours))
+        return tzi, _tz_label(tzi)
+    if isinstance(tz, str):
+        s = tz.strip()
+        if not s:
+            return None, ""
+        low = s.lower()
+        if low in ("utc", "z", "gmt", "utc+0", "gmt+0"):
+            return UTC, "UTC"
+        m = _TZ_MINUTE_RE.match(s) or _TZ_OFFSET_RE.match(s)
+        if m:
+            sign = -1 if m.group(1) == "-" else 1
+            hh = int(m.group(2))
+            mm = int(m.group(3) or 0)
+            if hh >= 24 or mm >= 60:
+                return None, "偏移 %r 非法，按 UTC 处理" % (s,)
+            tzi = timezone(sign * timedelta(hours=hh, minutes=mm))
+            return tzi, _tz_label(tzi)
+        if ZoneInfo is None:
+            return None, "无法解析时区 %r：解释器没有 zoneinfo，按 UTC 处理" % (s,)
+        try:
+            tzi = ZoneInfo(s)
+        except Exception as exc:
+            return None, ("无法解析时区 %r（%s：系统可能缺 tzdata），按 UTC 处理"
+                          % (s, type(exc).__name__))
+        return tzi, s
+    return None, "无法识别的时区参数 %r，按 UTC 处理" % (tz,)
+
+
+def _tz_label(tzi):
+    try:
+        off = datetime(2020, 6, 1, tzinfo=tzi).utcoffset()
+    except Exception:
+        return str(tzi)
+    if off is None:
+        return str(tzi)
+    total = int(off.total_seconds())
+    sign = "+" if total >= 0 else "-"
+    total = abs(total)
+    return "UTC%s%02d:%02d" % (sign, total // 3600, (total % 3600) // 60)
+
+
+def _localize_naive(naive, tz, sink, label, default_note):
+    """把"无时区的本地墙钟时间"折算成 UTC。
+
+    这是 FAT / HFS 语义的核心：磁盘上只有墙钟，没有时区。tz 没给时
+    按 UTC 处理，并写死一条 note —— 绝不静默。
+    """
+    tzi, tznote = _resolve_tz(tz)
+    if tzi is None:
+        if tznote:
+            _append_note(sink, "%s: %s" % (label, tznote))
+        _append_note(sink, "%s: %s" % (label, default_note))
+        return _finalize(naive.replace(tzinfo=UTC), label, sink)
+    try:
+        aware = naive.replace(tzinfo=tzi)
+        dt = aware.astimezone(UTC)
+    except (OverflowError, ValueError) as exc:
+        return _fail(sink, "%s: 本地时间折算失败（%s）" % (label, exc))
+    try:
+        dst = tzi.dst(aware)
+    except Exception:
+        dst = None
+    if dst not in (None, timedelta(0)):
+        _append_note(sink, "%s: 落在夏令时区间，歧义按 fold=0 取第一解（可能差 1 小时）"
+                     % label)
+    _append_note(sink, "%s: 本地时间按 %s 解释" % (label, tznote))
+    return _finalize(dt, label, sink)
+
+
+# ============================================================
+# 纪元换算
+# ============================================================
+
+def _ft(v, sink):
+    n = _as_number(v)
+    if n is None:
+        return _fail(sink, "from_filetime: 无法解析数值 %r" % (v,))
+    if n < 0:
+        return _fail(sink, "from_filetime: FILETIME 为负（%r），按无效处理（不纠正）"
+                     % (v,))
+    try:
+        dt = EPOCH_FILETIME + timedelta(seconds=n // 10 ** 7,
+                                        microseconds=(n % 10 ** 7) / 10.0)
+    except (OverflowError, ValueError):
+        return _fail(sink, "from_filetime: 数值 %r 溢出（100ns 计数过大）" % (v,))
+    return _finalize(dt, "from_filetime", sink)
+
+
+def _unix(v, sink, unit="s"):
+    n = _as_number(v)
+    if n is None:
+        return _fail(sink, "from_unix: 无法解析数值 %r" % (v,))
+    if unit not in _UNIX_UNITS:
+        raise TimelineError("from_unix: 未知单位 %r（支持 s/ms/us/ns）" % (unit,))
+    mult = _UNIX_UNITS[unit]
+    try:
+        dt = EPOCH_UNIX + timedelta(seconds=n * mult)
+    except (OverflowError, ValueError):
+        return _fail(sink, "from_unix: 数值 %r 溢出（单位 %s）" % (v, unit))
+    if n < 0:
+        _append_note(sink, "from_unix: 数值为负（%r），按 1970 之前的时间解释" % (v,))
+    return _finalize(dt, "from_unix", sink)
+
+
+def _hfs(v, sink, tz=None):
+    n = _as_number(v)
+    if n is None:
+        return _fail(sink, "from_hfs: 无法解析数值 %r" % (v,))
+    try:
+        naive = EPOCH_HFS_NAIVE + timedelta(seconds=n)
+    except (OverflowError, ValueError):
+        return _fail(sink, "from_hfs: 数值 %r 溢出" % (v,))
+    return _localize_naive(naive, tz, sink, "from_hfs", HFS_DEFAULT_NOTE)
+
+
+def _fat(v, sink, tz=None):
+    """FAT/exFAT DOS 日期时间：date<<16 | time，或 (date, time)，或 (y,m,d,h,mi,s)。"""
+    if isinstance(v, (tuple, list)):
+        if len(v) == 2:
+            date_word, time_word = _as_number(v[0]), _as_number(v[1])
+        elif len(v) == 6:
+            y, mo, d, hh, mi, ss = [_as_number(x) for x in v]
+            if None in (y, mo, d, hh, mi, ss):
+                return _fail(sink, "from_fat: 元组含非数值 %r" % (v,))
+            date_word = ((y - EPOCH_FAT_YEAR) << 9) | (mo << 5) | d
+            time_word = (hh << 11) | (mi << 5) | (ss // 2)
+        else:
+            return _fail(sink, "from_fat: 元组长度应为 2 或 6，收到 %d" % len(v))
+    else:
+        n = _as_number(v)
+        if n is None:
+            return _fail(sink, "from_fat: 无法解析数值 %r" % (v,))
+        if n < 0:
+            return _fail(sink, "from_fat: 打包值为负（%r）" % (v,))
+        date_word, time_word = n >> 16, n & 0xFFFF
+    if date_word is None or time_word is None:
+        return _fail(sink, "from_fat: 无法解析 date/time word %r" % (v,))
+    if date_word == 0:
+        return _fail(sink, "from_fat: DOS 日期字段为 0（FAT 里表示「无该时间」）")
+    year = EPOCH_FAT_YEAR + ((date_word >> 9) & 0x7F)
+    month = (date_word >> 5) & 0x0F
+    day = date_word & 0x1F
+    hour = (time_word >> 11) & 0x1F
+    minute = (time_word >> 5) & 0x3F
+    second = (time_word & 0x1F) * 2
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return _fail(sink, "from_fat: 月/日字段非法（%d-%d），按无效处理" % (month, day))
+    if not (hour <= 23 and minute <= 59 and second <= 58):
+        return _fail(sink, "from_fat: 时/分/秒字段非法（%d:%d:%d）" % (hour, minute, second))
+    try:
+        naive = datetime(year, month, day, hour, minute, second)
+    except ValueError as exc:
+        return _fail(sink, "from_fat: 日期不存在（%d-%d-%d %d:%d:%d，%s）"
+                     % (year, month, day, hour, minute, second, exc))
+    return _localize_naive(naive, tz, sink, "from_fat", FAT_DEFAULT_NOTE)
+
+
+def _cocoa(v, sink):
+    n = _as_number(v)
+    if n is None:
+        return _fail(sink, "from_cocoa: 无法解析数值 %r" % (v,))
+    try:
+        dt = EPOCH_COCOA + timedelta(seconds=n)
+    except (OverflowError, ValueError):
+        return _fail(sink, "from_cocoa: 数值 %r 溢出" % (v,))
+    return _finalize(dt, "from_cocoa", sink)
+
+
+def _chrome(v, sink):
+    n = _as_number(v)
+    if n is None:
+        return _fail(sink, "from_chrome: 无法解析数值 %r" % (v,))
+    if n < 0:
+        return _fail(sink, "from_chrome: 微秒计数为负（%r），按无效处理" % (v,))
+    try:
+        dt = EPOCH_CHROME + timedelta(seconds=n // 10 ** 6,
+                                      microseconds=n % 10 ** 6)
+    except (OverflowError, ValueError):
+        return _fail(sink, "from_chrome: 数值 %r 溢出" % (v,))
+    return _finalize(dt, "from_chrome", sink)
+
+
+_ISO_TRIM_RE = re.compile(r"(\.\d{6})\d+")
+_ISO_FORMATS = (
     "%Y-%m-%d %H:%M:%S",
-    "%Y-%m-%d %H:%M:%S.%f",
-    "%Y-%m-%dT%H:%M:%S",
-    "%Y-%m-%dT%H:%M:%S.%f",
-    "%Y-%m-%d %H:%M",
-    "%Y-%m-%d",
     "%Y/%m/%d %H:%M:%S",
-    "%Y/%m/%d %H:%M",
-    "%Y/%m/%d",
-    "%d/%m/%Y %H:%M:%S",
-    "%m/%d/%Y %H:%M:%S",
-    "%Y-%m-%d %H:%M:%S %z",
+    "%Y-%m-%d %H:%M",
+    "%Y%m%d%H%M%S",
+    "%Y-%m-%d",
+    "%a, %d %b %Y %H:%M:%S %z",
+    "%a %b %d %H:%M:%S %Y",
 )
 
 
-def _shift(dt, tz_offset_hours=None):
-    """把「墙钟值」按参考时区折算到 UTC。
-
-    dt 是已经按 UTC 语义构造出来的 datetime；tz_offset_hours 表示这个数值
-    实际所属时区（东八区传 8）。折算即减去该偏移。None / 0 视为已是 UTC。
-    """
-    if not tz_offset_hours:
-        return dt
-    return dt - datetime.timedelta(hours=float(tz_offset_hours))
-
-
-# ============================================================
-# 6 种时间戳换算
-# ============================================================
-def from_unix(sec, tz_offset_hours=None, micro=0):
-    """Unix 秒 -> 带 UTC 时区的 datetime"""
+def _iso_parse(v, sink):
+    if isinstance(v, datetime):
+        if v.tzinfo is None:
+            _append_note(sink, "from_iso: 收到 naive datetime，按 UTC 处理")
+            return _finalize(v.replace(tzinfo=UTC), "from_iso", sink)
+        return _finalize(v, "from_iso", sink)
+    if not isinstance(v, str):
+        return _fail(sink, "from_iso: 需要字符串，收到 %s" % type(v).__name__)
+    t = v.strip()
+    if not t:
+        return _fail(sink, "from_iso: 空字符串")
+    cand = t
+    if cand[-1] in "zZ":
+        cand = cand[:-1] + "+00:00"
+    cand = _ISO_TRIM_RE.sub(r"\1", cand)
+    dt = None
     try:
-        dt = UNIX_EPOCH + datetime.timedelta(seconds=int(sec), microseconds=int(micro))
-    except (OverflowError, ValueError, TypeError):
-        raise ValueError("Unix 时间戳越界: %r" % (sec,))
-    return _shift(dt, tz_offset_hours)
-
-
-def from_filetime(ft, tz_offset_hours=None):
-    """Windows FILETIME(1601-01-01 起的 100ns 计数) -> UTC datetime
-
-    unix = ft / 10**7 - 11644473600
-    微秒级截断（100ns 的三位无法塞进 datetime，按向下取整丢弃）。
-    """
-    try:
-        ft = int(ft)
-    except (TypeError, ValueError):
-        raise ValueError("FILETIME 必须是整数: %r" % (ft,))
-    whole, frac = divmod(ft, _FILETIME_TICKS)      # 整数运算，避免 float 丢精度
-    # whole 已经是「1601 起的秒」，直接加在 1601 纪元上；
-    # unix = ft/10**7 - 11644473600 只是同一件事的另一种写法。
-    try:
-        dt = FILETIME_EPOCH + datetime.timedelta(
-            seconds=whole, microseconds=frac // 10)
-    except (OverflowError, ValueError):
-        raise ValueError("FILETIME 越界: %r" % (ft,))
-    return _shift(dt, tz_offset_hours)
-
-
-def from_hfs(hfs, tz_offset_hours=None):
-    """HFS / HFS+ / HFSX 时间（1904-01-01 起的秒）-> UTC datetime
-
-    unix = hfs - 2082844800
-    """
-    try:
-        # hfs 本身就是「1904 起的秒」，直接加在 1904 纪元上；
-        # unix = hfs - 2082844800 是等价写法（2082844800 即两纪元之差）。
-        dt = HFS_EPOCH + datetime.timedelta(seconds=int(hfs))
-    except (OverflowError, ValueError, TypeError):
-        raise ValueError("HFS 时间戳越界: %r" % (hfs,))
-    return _shift(dt, tz_offset_hours)
-
-
-def from_apfs_ns(ns, tz_offset_hours=None):
-    """APFS 时间（1970-01-01 起的纳秒）-> UTC datetime（微秒精度）"""
-    try:
-        ns = int(ns)
-    except (TypeError, ValueError):
-        raise ValueError("APFS 纳秒必须是整数: %r" % (ns,))
-    sec, rem = divmod(ns, _NS_PER_SEC)
-    try:
-        dt = UNIX_EPOCH + datetime.timedelta(seconds=sec, microseconds=rem // 1000)
-    except (OverflowError, ValueError):
-        raise ValueError("APFS 纳秒越界: %r" % (ns,))
-    return _shift(dt, tz_offset_hours)
-
-
-def from_fat(date_word, time_word=None, tz_offset_hours=None,
-             sub10ms=0, with_flag=False):
-    """FAT / exFAT 的 DOS 日期时间 -> UTC datetime
-
-    参数：
-        date_word —— 16 位日期（year-1980 << 9 | month << 5 | day）
-        time_word —— 16 位时间（hour << 11 | min << 5 | sec/2）；为 None 时
-                     把 date_word 当成 32 位 dword（高 16 日期、低 16 时间）
-        sub10ms   —— exFAT 的 10ms 扩展位（0~199）
-        with_flag —— True 时返回 (datetime, tz_assumed)
-
-    FAT 本身不带时区：未给 tz_offset_hours 时按 UTC 解释，并把 tz_assumed
-    置 True（导出里保留这一标注，避免把「假定值」当「确证值」）。
-    """
-    word = int(date_word)
-    if time_word is None:
-        d, t = (word >> 16) & 0xFFFF, word & 0xFFFF
-    else:
-        d, t = word & 0xFFFF, int(time_word) & 0xFFFF
-
-    y = 1980 + ((d >> 9) & 0x7F)
-    mo = (d >> 5) & 0x0F
-    da = d & 0x1F
-    hh = (t >> 11) & 0x1F
-    mi = (t >> 5) & 0x3F
-    ss = (t & 0x1F) * 2
-
-    if not (1 <= mo <= 12 and 1 <= da <= 31):
-        raise ValueError("FAT 日期字非法: 0x%04X" % d)
-    if hh > 23 or mi > 59 or ss > 59:
-        raise ValueError("FAT 时间字非法: 0x%04X" % t)
-    if not (0 <= sub10ms <= 199):
-        raise ValueError("FAT 10ms 扩展越界: %r" % (sub10ms,))
-
-    try:
-        dt = datetime.datetime(y, mo, da, hh, mi, ss, tzinfo=_UTC)
-    except ValueError as e:
-        raise ValueError("FAT 日期不存在: %04d-%02d-%02d (%s)" % (y, mo, da, e))
-    dt = dt + datetime.timedelta(milliseconds=sub10ms * 10)
-    out = _shift(dt, tz_offset_hours)
-    if with_flag:
-        return out, tz_offset_hours is None
-    return out
-
-
-def from_ext4(sec, nsec=0, tz_offset_hours=None):
-    """ext4 时间（Unix 秒 + 纳秒扩展）-> UTC datetime（微秒精度）"""
-    try:
-        nsec = int(nsec or 0)
-    except (TypeError, ValueError):
-        raise ValueError("ext4 纳秒非法: %r" % (nsec,))
-    if not (0 <= nsec < _NS_PER_SEC):
-        raise ValueError("ext4 纳秒越界: %r" % (nsec,))
-    return from_unix(sec, tz_offset_hours, micro=nsec // 1000)
-
-
-def filetime_from_raw(raw, offset=0):
-    """从原始字节里读 FILETIME（小端 u64）并换算 -> UTC datetime"""
-    if len(raw) - offset < 8:
-        raise ValueError("字节不足 8，读不出 FILETIME")
-    (ft,) = struct.unpack_from("<Q", raw, offset)
-    return from_filetime(ft)
-
-
-def parse_dos_string(text, tz_offset_hours=None):
-    """解析 mkit.fat / mkit.exfat 给出的 'YYYY-MM-DD HH:MM:SS' 字符串
-
-    这类字符串没有时区，未给偏移时按 UTC 解释（与 from_fat 一致）。
-    """
-    if text is None:
-        return None
-    s = str(text).strip()
-    if not s:
-        return None
-    try:
-        dt = datetime.datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
+        dt = datetime.fromisoformat(cand)
     except ValueError:
-        raise ValueError("不是 DOS 时间字符串: %r" % (text,))
-    return _shift(dt.replace(tzinfo=_UTC), tz_offset_hours)
-
-
-# ============================================================
-# 通用时间归一
-# ============================================================
-def _from_number(value, epoch, tz_offset_hours):
-    kind = (epoch or "unix").lower()
-    if kind in ("unix", "unix_s", "posix"):
-        return from_unix(value, tz_offset_hours)
-    if kind in ("unix_ns", "apfs_ns", "ns"):
-        return from_apfs_ns(value, tz_offset_hours)
-    if kind == "filetime":
-        return from_filetime(value, tz_offset_hours)
-    if kind in ("hfs", "mac"):
-        return from_hfs(value, tz_offset_hours)
-    if kind in ("fat", "exfat", "dos"):
-        return from_fat(value, None, tz_offset_hours)
-    raise ValueError("未知时间戳格式: %r" % (epoch,))
-
-
-def coerce_dt(value, epoch="unix", tz_offset_hours=None, time_format=None):
-    """把任意时间字段统一成带 UTC 时区的 datetime
-
-    接受：
-        · datetime（naive 视为 UTC；带时区的转 UTC）
-        · date
-        · 字符串：ISO 8601 / 'YYYY-MM-DD HH:MM:SS' / 纯数字时间戳
-        · int / float：按 epoch 解释（unix / unix_ns / apfs_ns / filetime / hfs / fat）
-        · (sec, nsec) 二元组：按 ext4 解释
-    无法解析返回 None（适配器据此跳过该字段，不猜）。
-    """
-    if value is None:
-        return None
-
-    if isinstance(value, datetime.datetime):
-        if value.tzinfo is None:
-            return _shift(value.replace(tzinfo=_UTC), tz_offset_hours)
-        return value.astimezone(_UTC)
-
-    if isinstance(value, datetime.date):
-        dt = datetime.datetime(value.year, value.month, value.day, tzinfo=_UTC)
-        return _shift(dt, tz_offset_hours)
-
-    if isinstance(value, (tuple, list)):
-        if len(value) == 2 and epoch in ("ext4", "unix", None):
-            return from_ext4(value[0], value[1], tz_offset_hours)
-        return None
-
-    if isinstance(value, str):
-        s = value.strip()
-        if not s:
-            return None
-        if time_format:
+        for fmt in _ISO_FORMATS:
             try:
-                dt = datetime.datetime.strptime(s, time_format)
-            except ValueError:
-                return None
-            if dt.tzinfo is None:
-                return _shift(dt.replace(tzinfo=_UTC), tz_offset_hours)
-            return dt.astimezone(_UTC)
-        # 纯数字字符串当作时间戳
-        if s.lstrip("+-").replace(".", "", 1).isdigit():
-            try:
-                num = float(s) if "." in s else int(s)
-            except ValueError:
-                return None
-            try:
-                return _from_number(num, epoch, tz_offset_hours)
-            except (ValueError, OverflowError):
-                return None
-        iso = s[:-1] + "+00:00" if s.endswith("Z") else s
-        dt = None
-        try:
-            dt = datetime.datetime.fromisoformat(iso)
-        except ValueError:
-            for fmt in _TEXT_FORMATS:
-                try:
-                    dt = datetime.datetime.strptime(s, fmt)
-                    break
-                except ValueError:
-                    continue
-        if dt is None:
-            return None
-        if dt.tzinfo is None:
-            return _shift(dt.replace(tzinfo=_UTC), tz_offset_hours)
-        return dt.astimezone(_UTC)
-
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        try:
-            return _from_number(value, epoch, tz_offset_hours)
-        except (ValueError, OverflowError):
-            return None
-    return None
-
-
-# ============================================================
-# Event
-# ============================================================
-EVENT_FIELDS = ("ts", "ts_raw", "source", "artifact", "path",
-                "inode", "action", "detail", "tz_assumed")
-
-
-class Event(object):
-    """一条时间线事件（数据类）
-
-    ts        —— datetime，UTC 且带时区
-    ts_raw    —— 原始时间戳（int 或 str），留作复核
-    source    —— 来源模块名，如 'ntfs' / 'hfs' / 'regf' / 'evtx'
-    artifact  —— 具体痕迹名，如 'STANDARD_INFORMATION' / 'catalog' / 'LastWriteTime'
-    path      —— 文件路径或对象路径
-    inode     —— inode / MFT 号 / oid，可为 None
-    action    —— create / modify / access / change / delete / execute ...
-    detail    —— 附加说明
-    tz_assumed—— 时间戳原本无时区（FAT/exFAT），此处为 True
-    """
-
-    __slots__ = EVENT_FIELDS
-
-    def __init__(self, ts, ts_raw=None, source="", artifact="", path="",
-                 inode=None, action="", detail="", tz_assumed=False):
-        if isinstance(ts, datetime.datetime):
-            self.ts = ts if ts.tzinfo else ts.replace(tzinfo=_UTC)
-            self.ts = self.ts.astimezone(_UTC)
-        else:
-            dt = coerce_dt(ts, "unix")
-            if dt is None:
-                raise ValueError("Event.ts 不是可用时间: %r" % (ts,))
-            self.ts = dt
-        self.ts_raw = ts_raw
-        self.source = source or ""
-        self.artifact = artifact or ""
-        self.path = path or ""
-        self.inode = inode
-        self.action = (action or "").lower()
-        self.detail = detail or ""
-        self.tz_assumed = bool(tz_assumed)
-
-    # ---------------- 输出形态 ----------------
-    def ts_iso(self, sep="T"):
-        """ISO 8601（UTC）。有微秒就带上，便于排序与回读"""
-        s = self.ts.strftime("%Y-%m-%d" + sep + "%H:%M:%S")
-        if self.ts.microsecond:
-            s += ".%06d" % self.ts.microsecond
-        return s + "+00:00"
-
-    def ts_epoch(self):
-        """Unix 秒（向下取整）"""
-        return int(self.ts.timestamp())
-
-    def ts_micro(self):
-        """Unix 微秒（去重与排序用的整数键）"""
-        return int(round(self.ts.timestamp() * 1000000))
-
-    def key(self):
-        """去重键：(ts, source, path, action)"""
-        return (self.ts_micro(), self.source, self.path, self.action)
-
-    def as_row(self):
-        """CSV 行（None 统一成空串）"""
-        return {
-            "ts": self.ts.strftime("%Y-%m-%d %H:%M:%S") +
-                  (".%06d" % self.ts.microsecond if self.ts.microsecond else ""),
-            "ts_raw": "" if self.ts_raw is None else str(self.ts_raw),
-            "source": self.source,
-            "artifact": self.artifact,
-            "path": self.path,
-            "inode": "" if self.inode is None else str(self.inode),
-            "action": self.action,
-            "detail": self.detail,
-            "tz_assumed": "1" if self.tz_assumed else "0",
-        }
-
-    def to_dict(self):
-        """JSON 友好 dict"""
-        d = self.as_row()
-        d["ts"] = self.ts_iso()
-        d["inode"] = self.inode
-        d["tz_assumed"] = self.tz_assumed
-        return d
-
-    @classmethod
-    def from_dict(cls, row):
-        """从 dict 还原（ts 支持 ISO / 'YYYY-MM-DD HH:MM:SS'）"""
-        ts = coerce_dt(row.get("ts"))
-        if ts is None:
-            raise ValueError("缺少可用 ts 字段: %r" % (row,))
-        ino = row.get("inode")
-        if isinstance(ino, str):
-            ino = int(ino) if ino.strip().lstrip("+-").isdigit() else (ino or None)
-        flag = row.get("tz_assumed")
-        if isinstance(flag, str):
-            flag = flag.strip().lower() in ("1", "true", "yes", "y")
-        return cls(ts, row.get("ts_raw"), row.get("source", ""),
-                   row.get("artifact", ""), row.get("path", ""), ino,
-                   row.get("action", ""), row.get("detail", ""), bool(flag))
-
-    # ---------------- 比较 ----------------
-    def __eq__(self, other):
-        if not isinstance(other, Event):
-            return NotImplemented
-        return all(getattr(self, f) == getattr(other, f) for f in EVENT_FIELDS)
-
-    def __hash__(self):
-        return hash(self.key())
-
-    def __lt__(self, other):
-        return self.key() < other.key()
-
-    def __repr__(self):
-        return "<Event %s %s %s %r %s%s>" % (
-            self.ts_iso(sep=" "), self.source, self.action, self.path,
-            self.artifact, " tz_assumed" if self.tz_assumed else "")
-
-
-# ============================================================
-# 适配器 1：任意文件系统对象
-# ============================================================
-# 各模块条目字段 -> 动作。FAT / exFAT 的 ctime 其实是「创建时间」，
-# 与 POSIX 的 ctime（inode 变更）不是一回事，必须分开映射。
-_FAT_FIELDS = (("ctime", "create"), ("atime", "access"), ("mtime", "modify"))
-_GENERIC_FIELDS = (("mtime", "modify"), ("ctime", "change"),
-                   ("atime", "access"), ("btime", "create"), ("crtime", "create"))
-_FS_FIELD_ACTIONS = {
-    "fat": _FAT_FIELDS,
-    "exfat": _FAT_FIELDS,
-    "hfs": (("create", "create"), ("modify", "modify"),
-            ("attr_modify", "change"), ("access", "access"), ("backup", "backup")),
-    "xfs": (("mtime", "modify"), ("ctime", "change"), ("atime", "access")),
-    "ext4": (("crtime", "create"), ("mtime", "modify"), ("atime", "access"),
-             ("ctime", "change"), ("dtime", "delete")),
-    "squashfs": (("mtime", "modify"),),
-    "romfs": (("mtime", "modify"),),
-    "cramfs": (("mtime", "modify"),),
-}
-
-_FS_ARTIFACT = {
-    "fat": "dirent", "exfat": "dirent", "hfs": "catalog",
-    "xfs": "inode", "ext4": "inode", "squashfs": "inode",
-    "romfs": "inode", "cramfs": "inode", "ntfs": "STANDARD_INFORMATION",
-}
-
-# 无时区语义的模块：DOS 时间只能标注为「假定」
-_TZ_ASSUMED_KINDS = ("fat", "exfat")
-
-_INODE_ATTRS = ("inode", "ino", "cnid", "num", "offset", "slot_off")
-
-
-def _fs_kind(entry):
-    """按条目所属模块判断文件系统类型"""
-    if hasattr(entry, "si_times"):
-        return "ntfs"
-    mod = (type(entry).__module__ or "").lower()
-    tail = mod.split(".")[-1] if mod else ""
-    if tail in _FS_FIELD_ACTIONS or tail == "ntfs":
-        return tail
-    return "generic"
-
-
-def _split_walk_item(item):
-    """walk() 产出 (path, entry) 或仅 entry 两种形态都接受"""
-    if isinstance(item, tuple) and len(item) == 2:
-        path, entry = item
-        return (path if isinstance(path, str) else str(path)), entry
-    entry = item
-    path = getattr(entry, "path", None) or getattr(entry, "name", None) or ""
-    return str(path), entry
-
-
-def _entry_inode(entry):
-    for name in _INODE_ATTRS:
-        v = getattr(entry, name, None)
-        if isinstance(v, int) and not isinstance(v, bool):
-            return v
-    return None
-
-
-def _entry_deleted(entry):
-    if getattr(entry, "deleted", False):
-        return True
-    if getattr(entry, "is_deleted", False):
-        return True
-    # HFS：rec_off 为 None 表示已从 B 树摘除
-    if hasattr(entry, "rec_off") and getattr(entry, "rec_off", 0) is None:
-        return True
-    return False
-
-
-def _entry_size(entry):
-    v = getattr(entry, "size", None)
-    if isinstance(v, int):
-        return v
-    v = getattr(entry, "real_size", None)
-    return v if isinstance(v, int) else None
-
-
-def _safe_dt(value, epoch, tz):
-    try:
-        return coerce_dt(value, epoch, tz)
-    except (ValueError, OverflowError, TypeError):
-        return None
-
-
-def _ntfs_events(entry, path, kinds, tz, assumed, include_deleted):
-    """NTFS MFT 记录：$STANDARD_INFORMATION 的 4 个时间 + $FILE_NAME 的 4 个时间"""
-    deleted = _entry_deleted(entry)
-    if deleted and not include_deleted:
-        return
-    ino = _entry_inode(entry)
-    size = _entry_size(entry)
-    tag = "deleted" if deleted else "in-use"
-    detail_base = tag + (" dir" if getattr(entry, "is_dir", False) else "")
-    if size is not None:
-        detail_base += " %dB" % size
-
-    for attr, action in (("si_ctime", "create"), ("si_mtime", "modify"),
-                         ("si_atime", "access"), ("si_etime", "change")):
-        if kinds and action not in kinds:
-            continue
-        raw = getattr(entry, attr, None)
-        if raw is None:
-            continue
-        epoch = "filetime" if isinstance(raw, (int, float)) else "unix"
-        ts = _safe_dt(raw, epoch, tz)
-        if ts is None:
-            continue
-        yield Event(ts, raw if not isinstance(raw, datetime.datetime) else raw.isoformat(),
-                    "ntfs", "STANDARD_INFORMATION", path, ino, action,
-                    detail_base, assumed)
-
-    for fn in getattr(entry, "names", ()) or ():
-        ns = getattr(fn, "namespace_name", "")
-        for attr, action in (("ctime", "create"), ("mtime", "modify"),
-                             ("atime", "access"), ("etime", "change")):
-            if kinds and action not in kinds:
-                continue
-            raw = getattr(fn, attr, None)
-            if raw is None:
-                continue
-            ts = _safe_dt(raw, "filetime" if isinstance(raw, (int, float)) else "unix", tz)
-            if ts is None:
-                continue
-            detail = detail_base + (" ns=%s" % ns if ns else "")
-            yield Event(ts, raw if not isinstance(raw, datetime.datetime) else raw.isoformat(),
-                        "ntfs", "$FILE_NAME", path, ino, action, detail, assumed)
-
-
-def _stat_events(entry, path, kind, kinds, tz, include_deleted):
-    """通用目录项：按字段名映射动作，值可能是 datetime / 字符串 / int"""
-    deleted = _entry_deleted(entry)
-    if deleted and not include_deleted:
-        return
-    fields = _FS_FIELD_ACTIONS.get(kind, _GENERIC_FIELDS)
-    artifact = _FS_ARTIFACT.get(kind, "stat")
-    ino = _entry_inode(entry)
-    size = _entry_size(entry)
-    detail_base = ("deleted" if deleted else "in-use")
-    if size is not None:
-        detail_base += " %dB" % size
-    assumed = kind in _TZ_ASSUMED_KINDS and tz is None
-
-    for attr, action in fields:
-        if kinds and action not in kinds:
-            continue
-        raw = getattr(entry, attr, None)
-        if raw is None:
-            continue
-        if isinstance(raw, str):
-            ts = parse_dos_string(raw, tz) if kind in _TZ_ASSUMED_KINDS else None
-            if ts is None:
-                ts = _safe_dt(raw, "unix", tz)
-        else:
-            ts = _safe_dt(raw, "unix", tz)
-        if ts is None:
-            continue
-        raw_copy = raw if not isinstance(raw, datetime.datetime) else raw.isoformat()
-        yield Event(ts, raw_copy, kind, artifact, path, ino, action,
-                    detail_base, assumed)
-
-
-def from_fs(fs, kinds=None, tz_offset_hours=None, include_deleted=True,
-            max_entries=200000, walk_kw=None):
-    """从任意文件系统对象取时间戳，返回 Event 列表
-
-    参数：
-        fs               —— 需有 walk()；条目可以是 (path, entry) 二元组或 entry 本身
-        kinds            —— 只取这些动作，如 ("create", "modify")；None 取全部
-        tz_offset_hours  —— 无时区字段（FAT/exFAT）的参考时区；给了就折算成 UTC
-        include_deleted  —— 是否保留已删除条目
-        max_entries      —— 遍历条目上限（防呆）
-
-    兼容：
-        · mkit.fat    DirEntry  —— mtime/ctime/atime 均为 'YYYY-MM-DD HH:MM:SS'
-        · mkit.exfat  Entry     —— 同上
-        · mkit.hfs    HfsEntry  —— create/modify/attr_modify/access/backup
-        · mkit.xfs    XfsEntry  —— mtime（walk 里常为 None，会自动回查 inode）
-        · mkit.ntfs   MftEntry  —— si_times + names[]（$SI / $FN 两套时间）
-        · mkit.ext4   Inode     —— datetime；另含 crtime / dtime
-        · 其它模块只要条目带 mtime/ctime/atime/btime 就能用
-    """
-    if not hasattr(fs, "walk"):
-        raise TypeError("该对象没有 walk()，无法遍历: %r" % (fs,))
-
-    kinds_set = None
-    if kinds:
-        kinds_set = set(k.lower() for k in kinds)
-    kw = dict(walk_kw or {})
-
-    out = []
-    seen = 0
-    for item in fs.walk(**kw):
-        seen += 1
-        if seen > max_entries:
-            break
-        try:
-            path, entry = _split_walk_item(item)
-        except Exception:
-            continue
-        kind = _fs_kind(entry)
-
-        # XFS 的 walk 只带 inode 号，时间要在 inode 里取
-        if kind == "xfs" and getattr(entry, "mtime", None) is None:
-            ino = getattr(entry, "inode", None)
-            resolver = getattr(fs, "inode", None)
-            if ino is not None and callable(resolver):
-                try:
-                    full = resolver(ino)
-                except Exception:
-                    full = None
-                if full is not None:
-                    entry = full
-                    path = path or getattr(full, "name", "")
-
-        try:
-            if kind == "ntfs":
-                events = _ntfs_events(entry, path, kinds_set,
-                                      tz_offset_hours, False, include_deleted)
-            else:
-                events = _stat_events(entry, path, kind, kinds_set,
-                                      tz_offset_hours, include_deleted)
-            out.extend(events)
-        except Exception:
-            continue
-    return out
-
-
-# ============================================================
-# 适配器 2：注册表 hive
-# ============================================================
-def from_regf(hive, root=None, max_depth=32, action="modify",
-              artifact="LastWriteTime", include_root=True, max_keys=500000):
-    """从注册表 hive 取 key 的 LastWriteTime，返回 Event 列表
-
-    参数：
-        hive        —— mkit.regf.Hive 实例（有 root()）或 Key 实例；也接受 bytes
-        root        —— 起始键路径（反斜杠），None 表示 hive 根
-        max_depth   —— 递归深度上限
-        include_root—— 是否把起始键本身也算进去
-
-    key 的 LastWriteTime 语义是「该键最后一次被改写」，对应 action='modify'。
-    """
-    if isinstance(hive, (bytes, bytearray, memoryview)):
-        from .regf import Hive as _Hive       # 只在真需要时才导入
-        hive = _Hive(bytes(hive))
-
-    if hasattr(hive, "root") and callable(getattr(hive, "root")):
-        key = hive.open(root) if root else hive.root()
-        if key is None:
-            raise KeyError("hive 里找不到键: %r" % (root,))
-    elif hasattr(hive, "timestamp"):
-        key = hive
-    else:
-        raise TypeError("既不是 Hive 也不是 Key: %r" % (hive,))
-
-    out = []
-    stack = [(key, 0)]
-    seen = set()
-    visited = 0
-    while stack:
-        cur, depth = stack.pop()
-        visited += 1
-        if visited > max_keys:
-            break
-        off = getattr(cur, "offset", None)
-        if off is not None:
-            if off in seen:
-                continue
-            seen.add(off)
-
-        if include_root or depth > 0:
-            ts = getattr(cur, "timestamp", None)
-            if ts is not None:
-                try:
-                    dt = coerce_dt(ts, "filetime" if isinstance(ts, (int, float)) else "unix")
-                except (ValueError, OverflowError, TypeError):
-                    dt = None
-                if dt is not None:
-                    raw = ts.isoformat() if isinstance(ts, datetime.datetime) else ts
-                    out.append(Event(dt, raw, "regf", artifact,
-                                     getattr(cur, "path", "") or "",
-                                     off, action, "", False))
-        if depth >= max_depth:
-            continue
-        try:
-            subs = cur.subkeys()
-        except Exception:
-            subs = []
-        for sk in subs:
-            stack.append((sk, depth + 1))
-    return out
-
-
-# ============================================================
-# 适配器 3 / 4：CSV 与 JSON
-# ============================================================
-DEFAULT_COLUMNS = {f: f for f in EVENT_FIELDS}
-
-
-def _merge_columns(columns):
-    cols = dict(DEFAULT_COLUMNS)
-    if columns:
-        cols.update({k: v for k, v in columns.items() if v})
-    return cols
-
-
-def _row_to_event(row, cols, source_default="", epoch="unix",
-                  tz_offset_hours=None, time_format=None):
-    """dict 行 -> Event；缺 ts 或无法解析时返回 None"""
-    def pick(field):
-        name = cols.get(field)
-        if not name:
-            return None
-        v = row.get(name)
-        if isinstance(v, str) and not v.strip():
-            return None
-        return v
-
-    ts = coerce_dt(pick("ts"), epoch, tz_offset_hours, time_format)
-    if ts is None:
-        return None
-
-    ino = pick("inode")
-    if isinstance(ino, str):
-        ino = int(ino) if ino.strip().lstrip("+-").isdigit() else (ino or None)
-
-    flag = pick("tz_assumed")
-    if isinstance(flag, str):
-        flag = flag.strip().lower() in ("1", "true", "yes", "y")
-    elif flag is None:
-        flag = False
-
-    raw = pick("ts_raw")
-    return Event(ts, raw if raw is not None else (pick("ts")),
-                 pick("source") or source_default,
-                 pick("artifact") or "", pick("path") or "", ino,
-                 pick("action") or "", pick("detail") or "", bool(flag))
-
-
-def from_csv(path, columns=None, encoding="utf-8-sig", delimiter=",",
-             source=None, epoch="unix", tz_offset_hours=None,
-             time_format=None, limit=None):
-    """从已有 CSV 导入事件
-
-    columns —— 列名映射，键取 EVENT_FIELDS 里的字段名，值是 CSV 表头。
-               例如 {"ts": "时间", "path": "路径", "action": "动作"}
-    encoding—— 默认 utf-8-sig（兼容 Excel 带 BOM 与无 BOM 两种写法）
-    """
-    cols = _merge_columns(columns)
-    out = []
-    with open(path, "r", encoding=encoding, newline="") as f:
-        for row in csv.DictReader(f, delimiter=delimiter):
-            ev = _row_to_event(row, cols, source or "", epoch,
-                               tz_offset_hours, time_format)
-            if ev is not None:
-                out.append(ev)
-                if limit and len(out) >= limit:
-                    break
-    return out
-
-
-def from_json(path, columns=None, encoding="utf-8", source=None, epoch="unix",
-              tz_offset_hours=None, time_format=None, limit=None):
-    """从 JSON 导入事件
-
-    支持 JSON Lines（一行一个对象）与单个 JSON 数组两种写法。
-    columns 用法同 from_csv。
-    """
-    cols = _merge_columns(columns)
-    with open(path, "r", encoding=encoding) as f:
-        text = f.read()
-    stripped = text.lstrip()
-    if stripped.startswith("["):
-        data = json.loads(stripped)
-    else:
-        data = []
-        for line in text.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            data.append(json.loads(line))
-
-    out = []
-    for row in data:
-        if not isinstance(row, dict):
-            continue
-        ev = _row_to_event(row, cols, source or "", epoch,
-                           tz_offset_hours, time_format)
-        if ev is not None:
-            out.append(ev)
-            if limit and len(out) >= limit:
+                dt = datetime.strptime(t, fmt)
                 break
-    return out
+            except ValueError:
+                continue
+    if dt is None:
+        return _fail(sink, "from_iso: 无法解析 %r" % (v,))
+    if dt.tzinfo is None:
+        _append_note(sink, "from_iso: 字符串不带时区（%r），按 UTC 处理" % (v,))
+        dt = dt.replace(tzinfo=UTC)
+    else:
+        _append_note(sink, "from_iso: 字符串自带偏移 %s，已换算为 UTC"
+                     % _tz_label(dt.tzinfo))
+    return _finalize(dt, "from_iso", sink)
+
+
+def _any_number(n, sink):
+    a = abs(n)
+    if a >= 10 ** 17:
+        _append_note(sink, "from_any: 量级 %.3g 推断为 FILETIME(1601 起 100ns)" % a)
+        return _ft(n, sink)
+    if a >= 10 ** 14:
+        _append_note(sink, "from_any: 量级 %.3g 推断为 Chrome/WebKit(1601 起微秒)" % a)
+        return _chrome(n, sink)
+    if a >= 10 ** 11:
+        _append_note(sink, "from_any: 量级 %.3g 推断为 Unix 毫秒" % a)
+        return _unix(n, sink, "ms")
+    if a >= 10 ** 6:
+        _append_note(sink, "from_any: 量级 %.3g 推断为 Unix 秒" % a)
+        return _unix(n, sink, "s")
+    if a == 0:
+        _append_note(sink, "from_any: 值为 0，按 Unix 纪元 1970-01-01 解释")
+        return _unix(n, sink, "s")
+    _append_note(sink, "from_any: 数值 %r 过小，纪元不可判定"
+                       "（可能是 HFS/Cocoa 相对秒），返回 None" % (n,))
+    return None
+
+
+def _any(v, sink):
+    if isinstance(v, datetime):
+        if v.tzinfo is None:
+            _append_note(sink, "from_any: naive datetime 按 UTC 处理")
+            return _finalize(v.replace(tzinfo=UTC), "from_any", sink)
+        _append_note(sink, "from_any: 已是 aware datetime，换算到 UTC")
+        return _finalize(v, "from_any", sink)
+    if isinstance(v, str):
+        s = v.strip()
+        if not s:
+            return _fail(sink, "from_any: 空字符串")
+        if re.fullmatch(r"[+-]?\d+(\.\d+)?", s.replace("_", "")):
+            n = _as_number(s)
+            if n is not None:
+                return _any_number(n, sink)
+        dt = _iso_parse(v, sink)
+        if dt is not None:
+            return dt
+        return _fail(sink, "from_any: 无法识别的字符串 %r（既不是 ISO 也不是数值）"
+                     % (v,))
+    n = _as_number(v)
+    if n is not None:
+        return _any_number(n, sink)
+    return _fail(sink, "from_any: 不支持的类型 %s" % type(v).__name__)
+
+
+# ---- 公开接口：全部返回 tz-aware UTC datetime 或 None ----
+
+def from_filetime(v):
+    """FILETIME（1601-01-01 UTC 起 100ns）-> UTC datetime 或 None。"""
+    return _ft(v, _NOTES)
+
+
+def from_unix(v, unit="s"):
+    """Unix 纪元 -> UTC datetime 或 None。unit: s / ms / us / ns。"""
+    return _unix(v, _NOTES, unit)
+
+
+def from_hfs(v, tz=None):
+    """HFS/HFS+（1904-01-01 起秒，语义为本地墙钟）-> UTC datetime 或 None。"""
+    return _hfs(v, _NOTES, tz)
+
+
+def from_fat(v, tz=None):
+    """FAT/exFAT DOS 日期时间（本地墙钟，2 秒精度）-> UTC datetime 或 None。
+
+    v: 打包值 (date<<16 | time) / (date, time) / (y, m, d, h, mi, s)。
+    """
+    return _fat(v, _NOTES, tz)
+
+
+def from_cocoa(v):
+    """Cocoa / Core Data（2001-01-01 UTC 起秒）-> UTC datetime 或 None。"""
+    return _cocoa(v, _NOTES)
+
+
+def from_chrome(v):
+    """Chrome / WebKit（1601-01-01 起微秒）-> UTC datetime 或 None。"""
+    return _chrome(v, _NOTES)
+
+
+def from_iso(s):
+    """ISO8601 / 常见时间字符串 -> UTC datetime 或 None（无时区按 UTC + note）。"""
+    return _iso_parse(s, _NOTES)
+
+
+def from_any(v):
+    """尽力猜测纪元，返回 (datetime 或 None, 说明文字)。
+
+    说明文字永远非空且写明判定依据；判不出来就返回 (None, 原因)。
+    """
+    sink = []
+    dt = _any(v, sink)
+    note = "; ".join(sink)
+    for msg in sink:
+        _append_note(_NOTES, msg)
+    return dt, note
+
+
+# ---- 反向换算（自检往返 / 导出用） ----
+
+def to_filetime(dt):
+    """UTC datetime -> FILETIME 计数（可能为负，from_filetime 会拒绝负值）。"""
+    d = _as_utc(dt)
+    if d is None:
+        return None
+    delta = d - EPOCH_FILETIME
+    return ((delta.days * 86400 + delta.seconds) * 10 ** 7
+            + delta.microseconds * 10)
+
+
+def to_unix(dt, unit="s"):
+    """UTC datetime -> Unix 计数（unit: s/ms/us/ns）。"""
+    d = _as_utc(dt)
+    if d is None:
+        return None
+    if unit not in _UNIX_UNITS:
+        raise TimelineError("to_unix: 未知单位 %r" % (unit,))
+    delta = d - EPOCH_UNIX
+    secs = delta.days * 86400 + delta.seconds + delta.microseconds / 1e6
+    mult = _UNIX_UNITS[unit]
+    return int(secs / mult) if mult < 1 else int(secs)
+
+
+# ============================================================
+# source / kind 归一
+# ============================================================
+
+_SOURCE_ALIASES = {
+    "si": "ntfs:$STANDARD_INFORMATION",
+    "$si": "ntfs:$STANDARD_INFORMATION",
+    "standard_information": "ntfs:$STANDARD_INFORMATION",
+    "$standard_information": "ntfs:$STANDARD_INFORMATION",
+    "ntfs:si": "ntfs:$STANDARD_INFORMATION",
+    "fn": "ntfs:$FILE_NAME",
+    "$fn": "ntfs:$FILE_NAME",
+    "file_name": "ntfs:$FILE_NAME",
+    "$file_name": "ntfs:$FILE_NAME",
+    "ntfs:fn": "ntfs:$FILE_NAME",
+    "usn": "usn",
+    "$usn": "usn",
+    "usn_journal": "usn",
+    "$j": "usn",
+    "usnjrnl": "usn",
+    "fat": "fat",
+    "fat12": "fat",
+    "fat16": "fat",
+    "fat32": "fat",
+    "exfat": "fat",
+    "dos": "fat",
+    "ext": "ext4",
+    "ext2": "ext4",
+    "ext3": "ext4",
+    "ext4": "ext4",
+    "xfs": "xfs",
+    "hfs": "hfs",
+    "hfs+": "hfs",
+    "hfsplus": "hfs",
+    "apfs": "apfs",
+    "sqlite": "sqlite",
+    "sqlite3": "sqlite",
+    "db": "sqlite",
+    "unknown": "未知",
+    "none": "未知",
+    "": "未知",
+}
+
+
+def normalize_source(s):
+    """把各种写法归一到 SOURCE_NAMES 里的规范名；认不出就是 "未知"。"""
+    if not isinstance(s, str):
+        return "未知"
+    k = s.strip().lower()
+    if k in _SOURCE_ALIASES:
+        return _SOURCE_ALIASES[k]
+    if k in SOURCE_NAMES:
+        return k
+    if k.startswith("ntfs"):
+        if "file_name" in k or "$fn" in k:
+            return "ntfs:$FILE_NAME"
+        if "standard" in k or "$si" in k:
+            return "ntfs:$STANDARD_INFORMATION"
+    if k.startswith("usn"):
+        return "usn"
+    if k.startswith("ext"):
+        return "ext4"
+    if k.startswith("hfs"):
+        return "hfs"
+    if k.startswith("fat") or k.startswith("exfat"):
+        return "fat"
+    if k.startswith("sqlite"):
+        return "sqlite"
+    return "未知"
+
+
+_KIND_ALIASES = {
+    "created": "created",
+    "create": "created",
+    "creation": "created",
+    "born": "created",
+    "birth": "created",
+    "modified": "modified",
+    "modify": "modified",
+    "mtime": "modified",
+    "write": "modified",
+    "written": "modified",
+    "lastwritten": "modified",
+    "accessed": "accessed",
+    "access": "accessed",
+    "atime": "accessed",
+    "read": "accessed",
+    "changed": "changed",
+    "change": "changed",
+    "ctime": "changed",
+    "mft_change": "changed",
+    "mftchanged": "changed",
+    "metadata": "changed",
+    "renamed": "renamed",
+    "rename": "renamed",
+    "moved": "renamed",
+    "move": "renamed",
+    "deleted": "deleted",
+    "delete": "deleted",
+    "unlink": "deleted",
+    "removed": "deleted",
+    "usn": "usn",
+    "journal": "usn",
+    "entry": "usn",
+    "other": "other",
+    "unknown": "other",
+    "": "other",
+}
+
+
+def normalize_kind(k):
+    """把各种写法归一到 EVENT_KINDS；认不出就是 "other"。
+
+    注意（推断）：ctime -> changed（Sleuth Kit / mactime 约定）。
+    """
+    if not isinstance(k, str):
+        return "other"
+    t = k.strip().lower().replace(" ", "_").replace("-", "_")
+    if t in _KIND_ALIASES:
+        return _KIND_ALIASES[t]
+    if t in EVENT_KINDS:
+        return t
+    if t.startswith("create"):
+        return "created"
+    if t.startswith("modif") or t.startswith("write"):
+        return "modified"
+    if t.startswith("access"):
+        return "accessed"
+    if t.startswith("chang") or t.startswith("meta"):
+        return "changed"
+    if t.startswith("renam") or t.startswith("mov"):
+        return "renamed"
+    if t.startswith("delet") or t.startswith("unlink") or t.startswith("remov"):
+        return "deleted"
+    return "other"
 
 
 # ============================================================
 # Timeline
 # ============================================================
+
 class Timeline(object):
-    """事件聚合器：添加 -> 排序去重 -> 筛选 -> 统计 -> 导出"""
+    """事件聚合器：add / extend / 过滤 / 去重 / 统计 / 导出。
 
-    __slots__ = ("_events", "dedup")
+    所有事件的 timestamp 都已归一为 tz-aware UTC；tz_note 记录"这个时间是怎么
+    从原始语义推出来的"，不可省。
+    """
 
-    def __init__(self, events=None, dedup=True):
+    def __init__(self, fat_tz=None):
         self._events = []
-        self.dedup = bool(dedup)
-        if events:
-            self.extend(events)
+        self.fat_tz = fat_tz
+        self._tzinfo, self._tznote = _resolve_tz(fat_tz)
 
-    # ---------------- 添加 ----------------
-    def add(self, event):
-        """加一条事件，返回它本身"""
-        if not isinstance(event, Event):
-            raise TypeError("只接受 Event: %r" % (event,))
-        self._events.append(event)
-        return event
-
-    def extend(self, events):
-        """批量添加（接受列表 / 生成器 / 另一个 Timeline），返回新增条数"""
-        if isinstance(events, Timeline):
-            events = events.events()
-        n = 0
-        for ev in events:
-            if not isinstance(ev, Event):
-                raise TypeError("只接受 Event: %r" % (ev,))
-            self._events.append(ev)
-            n += 1
-        return n
-
-    def clear(self):
-        self._events = []
+    # ---- 基本属性 ----
 
     def __len__(self):
         return len(self._events)
 
     def __iter__(self):
-        return iter(self.events())
+        return iter(self.sorted())
 
     def __repr__(self):
-        return "<Timeline %d 条%s>" % (len(self._events),
-                                       "" if self.dedup else " 未去重")
+        return "<Timeline %d events tz=%s>" % (len(self._events), self.tz_label())
 
-    # ---------------- 排序 + 去重 ----------------
-    def events(self, dedup=None):
-        """按时间排序的事件列表（默认去重，保留最先加入的那条）"""
-        use = self.dedup if dedup is None else bool(dedup)
-        if use:
-            seen = set()
-            kept = []
-            for ev in self._events:
-                k = ev.key()
-                if k in seen:
-                    continue
-                seen.add(k)
-                kept.append(ev)
-        else:
-            kept = list(self._events)
-        kept.sort(key=lambda e: e.key())
-        return kept
+    def tz_label(self):
+        if self._tzinfo is None:
+            return "UTC（未指定本地时区）"
+        return self._tznote or str(self._tzinfo)
 
-    # ---------------- 筛选 ----------------
-    def filter(self, start=None, end=None, source=None, path_contains=None,
-               action=None):
-        """筛选，返回新 Timeline（区间为闭区间）"""
-        t0 = coerce_dt(start) if start is not None else None
-        t1 = coerce_dt(end) if end is not None else None
-        srcs = None
-        if source is not None:
-            srcs = set([source] if isinstance(source, str) else list(source))
-        acts = None
-        if action is not None:
-            acts = set([action] if isinstance(action, str) else list(action))
-            acts = set(a.lower() for a in acts)
-        needle = path_contains.lower() if path_contains else None
+    # ---- 时间戳归一 ----
 
-        out = Timeline(dedup=self.dedup)
-        for ev in self.events():
-            if t0 is not None and ev.ts < t0:
+    def _bound(self, v, name):
+        if v is None:
+            return None
+        if isinstance(v, datetime):
+            dt = _as_utc(v)
+            if dt is None:
+                raise TimelineError("%s 时间无法解析：%r" % (name, v))
+            return dt
+        dt, note = from_any(v)
+        if dt is None:
+            raise TimelineError("%s 时间无法解析：%r（%s）" % (name, v, note))
+        return dt
+
+    def _coerce(self, ts, source):
+        """ts / source -> (UTC datetime 或 None, notes list)。"""
+        sink = []
+        if isinstance(ts, datetime):
+            if ts.tzinfo is None:
+                if self._tzinfo is None:
+                    if source == "fat":
+                        _append_note(sink, FAT_DEFAULT_NOTE)
+                    elif source == "hfs":
+                        _append_note(sink, HFS_DEFAULT_NOTE)
+                    else:
+                        _append_note(sink, NAIVE_DEFAULT_NOTE)
+                    return _finalize(ts.replace(tzinfo=UTC), "add(naive)", sink), sink
+                try:
+                    dt = ts.replace(tzinfo=self._tzinfo).astimezone(UTC)
+                except (OverflowError, ValueError) as exc:
+                    _append_note(sink, "add(naive): 折算失败（%s）" % (exc,))
+                    return None, sink
+                _append_note(sink, "add(naive): naive 时间按 %s 解释" % self.tz_label())
+                return _finalize(dt, "add(naive)", sink), sink
+            off = ts.utcoffset()
+            if off is not None and off != timedelta(0):
+                _append_note(sink, "add(aware): 原始时间带偏移 %s，已换算为 UTC"
+                             % _tz_label(ts.tzinfo))
+            return _finalize(ts, "add(aware)", sink), sink
+
+        # 非 datetime：按 source 选换算器
+        conv = self._converter_for(source)
+        if conv is not None:
+            local = []
+            dt = conv(ts)
+            sink.extend(local)
+            sink.extend(pop_notes())
+            if dt is not None:
+                return dt, sink
+            _append_note(sink, "add: source=%s 的专用换算失败，回退 from_any" % source)
+        dt, note = from_any(ts)
+        if note:
+            _append_note(sink, note)
+        return dt, sink
+
+    def _converter_for(self, source):
+        """按 source 选换算器（source 已知时不该用量级猜）。"""
+        fat_tz = self.fat_tz
+        if source in ("ntfs:$STANDARD_INFORMATION", "ntfs:$FILE_NAME", "usn"):
+            def _conv(v):
+                n = _as_number(v)
+                if n is not None and abs(n) >= 10 ** 15:
+                    return from_filetime(v)
+                _append_note(_NOTES, "add: source=%s 的数值量级不像 FILETIME，"
+                                     "改用量级启发式" % source)
+                return None
+            return _conv
+        if source == "fat":
+            return lambda v: from_fat(v, fat_tz)
+        if source == "hfs":
+            return lambda v: from_hfs(v, fat_tz)
+        if source == "cocoa":
+            return from_cocoa
+        if source == "chrome":
+            return from_chrome
+        if source == "apfs":
+            def _conv_apfs(v):
+                n = _as_number(v)
+                if n is not None and abs(n) >= 10 ** 15:
+                    _append_note(_NOTES, "add: source=apfs 按 Unix 纳秒解释（推断）")
+                    return from_unix(v, "ns")
+                _append_note(_NOTES, "add: source=apfs 数值量级像秒，按 Unix 秒解释（推断）")
+                return from_unix(v, "s")
+            return _conv_apfs
+        if source in ("ext4", "xfs"):
+            return lambda v: from_unix(v, "s")
+        return None
+
+    # ---- 写入 ----
+
+    def add(self, ts, source, kind="other", path=None, inode=None,
+            raw_time=None, detail=None, tz_note=None):
+        """加一条事件，返回 TimelineEvent（tmestamp 已归一为 UTC）。
+
+        ts 可以是：tz-aware datetime / naive datetime（按 fat_tz 或 UTC 解释，
+        并写 note）/ 原始数值或字符串（按 source 选换算器，失败再 from_any）。
+        彻底解析不出来时抛 TimelineError —— 取证上宁可炸掉也不塞假时间。
+        """
+        src = normalize_source(source)
+        knd = normalize_kind(kind)
+        if raw_time is None and not isinstance(ts, datetime):
+            raw_time = ts
+        dt, sink = self._coerce(ts, src)
+        if dt is None:
+            raise TimelineError(
+                "无法解析时间戳 ts=%r（source=%s）：%s"
+                % (ts, src, "; ".join(sink) or "无说明"))
+        if tz_note:
+            _append_note(sink, str(tz_note))
+        joined = []
+        for msg in sink:
+            if msg and msg not in joined:
+                joined.append(msg)
+        ev = {
+            "timestamp": dt,
+            "raw_time": raw_time,
+            "source": src,
+            "kind": knd,
+            "path": path,
+            "inode": inode,
+            "detail": dict(detail) if detail else {},
+            "tz_note": "; ".join(joined) if joined else None,
+        }
+        self._events.append(ev)
+        return ev
+
+    def extend(self, events):
+        """批量加事件：支持 TimelineEvent dict、Timeline、以及 (ts, source) 元组。"""
+        count = 0
+        for e in events:
+            if isinstance(e, dict):
+                self.add(e.get("timestamp"), e.get("source", "未知"),
+                         e.get("kind", "other"), e.get("path"), e.get("inode"),
+                         e.get("raw_time"), e.get("detail"), e.get("tz_note"))
+            elif isinstance(e, (tuple, list)) and len(e) >= 2:
+                self.add(e[0], e[1],
+                         e[2] if len(e) > 2 else "other",
+                         e[3] if len(e) > 3 else None)
+            else:
+                self.add(e, "未知")
+            count += 1
+        return count
+
+    def extend_raw(self, timeline):
+        """直接并入另一条 Timeline 的既定事件（保留其 tz_note，不重新归一）。"""
+        n = 0
+        for e in getattr(timeline, "_events", []):
+            self._events.append(dict(e, detail=dict(e.get("detail") or {})))
+            n += 1
+        return n
+
+    # ---- 读取 ----
+
+    def events(self, start=None, end=None):
+        """按时间窗过滤（闭区间 [start, end]），返回插入序的 list。"""
+        lo = self._bound(start, "start")
+        hi = self._bound(end, "end")
+        out = []
+        for ev in self._events:
+            t = ev["timestamp"]
+            if lo is not None and t < lo:
                 continue
-            if t1 is not None and ev.ts > t1:
+            if hi is not None and t > hi:
                 continue
-            if srcs is not None and ev.source not in srcs:
-                continue
-            if acts is not None and ev.action not in acts:
-                continue
-            if needle is not None and needle not in ev.path.lower():
-                continue
-            out.add(ev)
+            out.append(ev)
         return out
 
-    # ---------------- 统计 ----------------
+    def sorted(self, start=None, end=None):
+        """按时间升序（稳定排序：同一时刻保持插入序）。"""
+        return sorted(self.events(start, end), key=lambda e: e["timestamp"])
+
+    # ---- 去重 ----
+
+    def dedup(self, window_seconds=0):
+        """就地去重，返回删掉的条数。
+
+        window_seconds == 0：只有 (timestamp, source, kind, path, inode,
+        raw_time, detail) 完全相同才删（"完全重复"）。
+        window_seconds > 0：同一 (source, kind, path, inode) 且在窗口内
+        与上一条保留下来的事件相距 <= window_seconds 即视为重复。
+        """
+        if not self._events:
+            return 0
+        if window_seconds < 0:
+            raise TimelineError("dedup: window_seconds 不能为负（%r）"
+                                % (window_seconds,))
+        ordered = sorted(self._events, key=lambda e: e["timestamp"])
+        kept = []
+        removed = 0
+        seen = set()
+        last = {}
+        for ev in ordered:
+            if window_seconds == 0:
+                sig = (ev["timestamp"], ev["source"], ev["kind"], ev["path"],
+                       _freeze(ev["inode"]), _freeze(ev["raw_time"]),
+                       _freeze(ev["detail"]))
+                if sig in seen:
+                    removed += 1
+                    continue
+                seen.add(sig)
+            else:
+                key = (ev["source"], ev["kind"], ev["path"],
+                       _freeze(ev["inode"]))
+                prev = last.get(key)
+                if prev is not None:
+                    delta = (ev["timestamp"] - prev).total_seconds()
+                    if delta <= window_seconds:
+                        removed += 1
+                        continue
+                last[key] = ev["timestamp"]
+            kept.append(ev)
+        self._events = kept
+        return removed
+
+    # ---- 统计 / 结构 ----
+
     def stats(self):
-        """统计：总数 / 时间跨度 / 按 source / 按 action / 按天"""
-        evs = self.events()
-        by_source = {}
-        by_action = {}
-        by_day = {}
-        by_artifact = {}
-        for ev in evs:
-            by_source[ev.source] = by_source.get(ev.source, 0) + 1
-            by_action[ev.action] = by_action.get(ev.action, 0) + 1
-            by_artifact[ev.artifact] = by_artifact.get(ev.artifact, 0) + 1
-            day = ev.ts.strftime("%Y-%m-%d")
-            by_day[day] = by_day.get(day, 0) + 1
-
-        span = 0.0
-        if len(evs) >= 2:
-            span = (evs[-1].ts - evs[0].ts).total_seconds()
-
+        """计数 / 最早 / 最晚 / 按 source / 按 kind / tz_note 分布。"""
+        evs = self.sorted()
+        ts_list = [e["timestamp"] for e in evs]
+        earliest = ts_list[0] if ts_list else None
+        latest = ts_list[-1] if ts_list else None
         return {
-            "total": len(evs),
-            "start": evs[0].ts_iso() if evs else None,
-            "end": evs[-1].ts_iso() if evs else None,
-            "start_epoch": evs[0].ts_epoch() if evs else None,
-            "end_epoch": evs[-1].ts_epoch() if evs else None,
-            "span_seconds": span,
-            "span_hours": round(span / 3600.0, 3),
-            "span_days": round(span / 86400.0, 3),
-            "by_source": dict(sorted(by_source.items())),
-            "by_action": dict(sorted(by_action.items())),
-            "by_artifact": dict(sorted(by_artifact.items())),
-            "by_day": dict(sorted(by_day.items())),
-            "tz_assumed": sum(1 for e in evs if e.tz_assumed),
+            "count": len(evs),
+            "earliest": earliest,
+            "latest": latest,
+            "earliest_iso": _iso(earliest),
+            "latest_iso": _iso(latest),
+            "span_seconds": ((latest - earliest).total_seconds()
+                             if ts_list else None),
+            "by_source": dict(Counter(e["source"] for e in evs)),
+            "by_kind": dict(Counter(e["kind"] for e in evs)),
+            "with_path": sum(1 for e in evs if e["path"]),
+            "with_inode": sum(1 for e in evs if e["inode"] is not None),
+            "path_count": len({e["path"] for e in evs if e["path"]}),
+            "inode_count": len({_freeze(e["inode"]) for e in evs
+                                if e["inode"] is not None}),
+            "tz_notes": dict(Counter(e["tz_note"] for e in evs if e["tz_note"])),
+            "fat_tz": self.tz_label(),
         }
 
-    def heatmap(self, by="day"):
-        """活动热力图数据：[(标签, 计数)]，按标签升序
-
-        by —— day / hour / week / month
-        """
-        mode = (by or "day").lower()
-        if mode not in ("day", "hour", "week", "month"):
-            raise ValueError("by 只支持 day / hour / week / month: %r" % (by,))
-        buckets = {}
-        for ev in self.events():
-            if mode == "day":
-                label = ev.ts.strftime("%Y-%m-%d")
-            elif mode == "hour":
-                label = ev.ts.strftime("%Y-%m-%dT%H")
-            elif mode == "month":
-                label = ev.ts.strftime("%Y-%m")
-            else:
-                iso = ev.ts.isocalendar()
-                label = "%04d-W%02d" % (iso[0], iso[1])
-            buckets[label] = buckets.get(label, 0) + 1
-        return sorted(buckets.items())
-
-    def gaps(self, min_hours=24):
-        """活动空档：相邻事件间隔 >= min_hours 小时即记一条
-
-        取证上用于判断「关机期 / 休眠期 / 数据被清理期」。
-        返回 [{"start", "end", "hours", "before", "after", ...}]，按时间升序。
-        """
-        evs = self.events()
+    def gaps(self, threshold_seconds=3600):
+        """时间空洞：相邻事件间隔 > threshold_seconds 的区间（取证空白期）。"""
+        if threshold_seconds < 0:
+            raise TimelineError("gaps: threshold_seconds 不能为负（%r）"
+                                % (threshold_seconds,))
+        evs = self.sorted()
         out = []
-        limit = float(min_hours) * 3600.0
         for a, b in zip(evs, evs[1:]):
-            delta = (b.ts - a.ts).total_seconds()
-            if delta < limit:
-                continue
-            out.append({
-                "start": a.ts_iso(),
-                "end": b.ts_iso(),
-                "hours": round(delta / 3600.0, 3),
-                "days": round(delta / 86400.0, 3),
-                "before": a.path,
-                "after": b.path,
-                "before_source": a.source,
-                "after_source": b.source,
-            })
+            delta = (b["timestamp"] - a["timestamp"]).total_seconds()
+            if delta > threshold_seconds:
+                out.append({
+                    "start": a["timestamp"],
+                    "end": b["timestamp"],
+                    "seconds": delta,
+                    "from_source": a["source"],
+                    "to_source": b["source"],
+                    "from_path": a["path"],
+                    "to_path": b["path"],
+                })
         return out
 
-    # ---------------- 导出 ----------------
+    def bursts(self, window_seconds=60, min_events=5):
+        """密集活动窗口：window_seconds 内 >= min_events 条事件的连续段。"""
+        if window_seconds <= 0:
+            raise TimelineError("bursts: window_seconds 必须为正（%r）"
+                                % (window_seconds,))
+        if min_events < 2:
+            raise TimelineError("bursts: min_events 至少为 2（%r）" % (min_events,))
+        evs = self.sorted()
+        n = len(evs)
+        out = []
+        i = 0
+        while i < n:
+            j = i
+            while (j + 1 < n and
+                   (evs[j + 1]["timestamp"] - evs[i]["timestamp"]).total_seconds()
+                   <= window_seconds):
+                j += 1
+            count = j - i + 1
+            if count >= min_events:
+                seg = evs[i:j + 1]
+                out.append({
+                    "start": seg[0]["timestamp"],
+                    "end": seg[-1]["timestamp"],
+                    "count": count,
+                    "span_seconds": (seg[-1]["timestamp"]
+                                     - seg[0]["timestamp"]).total_seconds(),
+                    "window_seconds": window_seconds,
+                    "sources": dict(Counter(e["source"] for e in seg)),
+                    "kinds": dict(Counter(e["kind"] for e in seg)),
+                    "paths": [e["path"] for e in seg if e["path"]][:10],
+                })
+                i = j + 1
+            else:
+                i += 1
+        return out
+
+    # ---- 过滤 ----
+
+    def filter(self, sources=None, kinds=None, pattern=None):
+        """返回新的 Timeline（原对象一条不动）。
+
+        sources / kinds：规范名或别名，大小写不敏感，可给单值或可迭代。
+        pattern：正则（re.search，忽略大小写）匹配 path 或 detail 的 JSON；
+                 正则写错时退化为子串匹配，不抛。
+        """
+        srcs = None
+        if sources is not None:
+            srcs = {normalize_source(s) for s in _as_list(sources)}
+        knds = None
+        if kinds is not None:
+            knds = {normalize_kind(k) for k in _as_list(kinds)}
+        matcher = _compile_pattern(pattern)
+        out = Timeline(self.fat_tz)
+        for ev in self._events:
+            if srcs is not None and ev["source"] not in srcs:
+                continue
+            if knds is not None and ev["kind"] not in knds:
+                continue
+            if matcher is not None and not matcher(ev):
+                continue
+            out._events.append(dict(ev, detail=dict(ev.get("detail") or {})))
+        return out
+
+    # ---- 导出 ----
+
+    _CSV_HEADER = ("timestamp", "timestamp_unix", "raw_time", "source", "kind",
+                   "path", "inode", "tz_note", "detail")
+
     def to_csv(self, path, encoding="utf-8-sig"):
-        """导出 CSV。默认 utf-8-sig，Excel 直接打开中文不乱码"""
-        evs = self.events()
-        with open(path, "w", encoding=encoding, newline="") as f:
-            w = csv.DictWriter(f, fieldnames=list(EVENT_FIELDS))
-            w.writeheader()
-            for ev in evs:
-                w.writerow(ev.as_row())
-        return len(evs)
+        """导出 CSV（默认 utf-8-sig，Excel 直接双击不乱码），返回写入路径。"""
+        p = os.fspath(path)
+        parent = os.path.dirname(os.path.abspath(p))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        evs = self.sorted()
+        with open(p, "w", encoding=encoding, newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(list(self._CSV_HEADER))
+            for e in evs:
+                ts = e["timestamp"]
+                w.writerow([
+                    _iso(ts),
+                    "%.6f" % ts.timestamp(),
+                    _scalar(e["raw_time"]),
+                    e["source"],
+                    e["kind"],
+                    e["path"] if e["path"] is not None else "",
+                    _scalar(e["inode"]),
+                    e["tz_note"] or "",
+                    _scalar(e["detail"]),
+                ])
+        return p
 
-    def to_jsonl(self, path, encoding="utf-8"):
-        """导出 JSON Lines（一行一个事件，ts 为 ISO 8601 +00:00）"""
-        evs = self.events()
-        with open(path, "w", encoding=encoding, newline="\n") as f:
-            for ev in evs:
-                f.write(json.dumps(ev.to_dict(), ensure_ascii=False) + "\n")
-        return len(evs)
+    def to_json(self, path):
+        """导出 JSON（含 stats 与逐条事件），返回写入路径。"""
+        p = os.fspath(path)
+        parent = os.path.dirname(os.path.abspath(p))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        evs = self.sorted()
+        st = self.stats()
+        blob = {
+            "generator": "mkit.timeline",
+            "generated_at": _iso(datetime.now(UTC)),
+            "count": len(evs),
+            "fat_tz": self.tz_label(),
+            "stats": {
+                "count": st["count"],
+                "earliest_iso": st["earliest_iso"],
+                "latest_iso": st["latest_iso"],
+                "span_seconds": st["span_seconds"],
+                "by_source": st["by_source"],
+                "by_kind": st["by_kind"],
+                "with_path": st["with_path"],
+                "with_inode": st["with_inode"],
+            },
+            "events": [
+                {
+                    "timestamp": _iso(e["timestamp"]),
+                    "timestamp_unix": e["timestamp"].timestamp(),
+                    "raw_time": e["raw_time"],
+                    "source": e["source"],
+                    "kind": e["kind"],
+                    "path": e["path"],
+                    "inode": e["inode"],
+                    "tz_note": e["tz_note"],
+                    "detail": e["detail"],
+                }
+                for e in evs
+            ],
+        }
+        with open(p, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(blob, fh, ensure_ascii=False, indent=2, default=str,
+                      sort_keys=False)
+            fh.write("\n")
+        return p
 
-    def to_sqlite(self, path, table="events"):
-        """导出 SQLite：建表 + 索引，便于用 SQL 二次查询"""
-        evs = self.events()
-        if os.path.exists(path):
-            os.remove(path)
-        con = sqlite3.connect(path)
+
+# ============================================================
+# 模块级函数
+# ============================================================
+
+def _compile_pattern(pattern):
+    if pattern is None:
+        return None
+    pats = [p for p in _as_list(pattern) if p]
+    if not pats:
+        return None
+    compiled = []
+    for p in pats:
+        if hasattr(p, "search"):
+            compiled.append(p)
+            continue
         try:
-            cur = con.cursor()
-            cur.execute(
-                "CREATE TABLE %s ("
-                "id INTEGER PRIMARY KEY AUTOINCREMENT,"
-                "ts TEXT NOT NULL,"          # ISO 8601 UTC
-                "ts_epoch INTEGER NOT NULL,"  # Unix 秒
-                "ts_us INTEGER NOT NULL,"     # Unix 微秒，排序用
-                "ts_raw TEXT,"
-                "source TEXT NOT NULL,"
-                "artifact TEXT,"
-                "path TEXT,"
-                "inode INTEGER,"
-                "action TEXT,"
-                "detail TEXT,"
-                "tz_assumed INTEGER)" % table)
-            cur.executemany(
-                "INSERT INTO %s (ts, ts_epoch, ts_us, ts_raw, source, artifact,"
-                " path, inode, action, detail, tz_assumed)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?)" % table,
-                [(ev.ts_iso(), ev.ts_epoch(), ev.ts_micro(),
-                  "" if ev.ts_raw is None else str(ev.ts_raw),
-                  ev.source, ev.artifact, ev.path, ev.inode, ev.action,
-                  ev.detail, 1 if ev.tz_assumed else 0) for ev in evs])
-            cur.execute("CREATE INDEX idx_%s_ts ON %s(ts_us)" % (table, table))
-            cur.execute("CREATE INDEX idx_%s_source ON %s(source)" % (table, table))
-            cur.execute("CREATE INDEX idx_%s_action ON %s(action)" % (table, table))
-            cur.execute("CREATE INDEX idx_%s_path ON %s(path)" % (table, table))
-            con.commit()
-        finally:
-            con.close()
-        return len(evs)
+            compiled.append(re.compile(str(p), re.IGNORECASE))
+        except re.error:
+            compiled.append(str(p).lower())
+    substrs = [p for p in compiled if isinstance(p, str)]
 
-    # ---------------- 便捷 ----------------
-    def sources(self):
-        """出现过的 source 列表"""
-        return sorted({ev.source for ev in self.events()})
+    def _match(ev):
+        hay = []
+        if ev.get("path"):
+            hay.append(str(ev["path"]))
+        if ev.get("detail"):
+            hay.append(_freeze(ev["detail"]))
+        if ev.get("tz_note"):
+            hay.append(str(ev["tz_note"]))
+        text = " ".join(hay)
+        low = text.lower()
+        for rx in compiled:
+            if isinstance(rx, str):
+                if rx in low:
+                    return True
+            elif rx.search(text):
+                return True
+        return False
 
-    def span(self):
-        """(最早, 最晚) 事件；(空时间线返回 (None, None))"""
-        evs = self.events()
+    return _match
+
+
+def merge(*timelines):
+    """把多个 Timeline（或事件序列）合并成一条新 Timeline。"""
+    tz = None
+    for t in timelines:
+        if isinstance(t, Timeline) and t.fat_tz is not None:
+            tz = t.fat_tz
+            break
+    out = Timeline(tz)
+    for t in timelines:
+        if t is None:
+            continue
+        if isinstance(t, Timeline):
+            out.extend_raw(t)
+        else:
+            out.extend(t)
+    return out
+
+
+def _extract_events(obj):
+    """从任意对象/可迭代里捞出事件列表（describe 的容错入口）。"""
+    try:
+        ev = getattr(obj, "_events", None)
+        if ev is not None:
+            return list(ev)
+    except Exception:
+        pass
+    try:
+        fn = getattr(obj, "events", None)
+        if callable(fn):
+            got = fn()
+            if got is not None:
+                return list(got)
+    except Exception:
+        pass
+    try:
+        return list(obj)
+    except Exception:
+        return None
+
+
+def describe(timeline):
+    """给出时间线的人类可读摘要（dict）。任何输入都不抛，错误写进 error。"""
+    info = {"ok": False, "input_type": type(timeline).__name__}
+    try:
+        evs = _extract_events(timeline)
+        if evs is None:
+            info["error"] = ("无法提取事件：既不是 Timeline，也没有可迭代的 "
+                             "_events / events()")
+            return info
+        sources = Counter()
+        kinds = Counter()
+        tz_notes = Counter()
+        paths = set()
+        inodes = set()
+        ts_list = []
+        for e in evs:
+            try:
+                if isinstance(e, dict):
+                    t = e.get("timestamp")
+                    src = e.get("source")
+                    source_name = normalize_source(src) if src else "未知"
+                    sources[source_name] += 1
+                    kinds[normalize_kind(e.get("kind"))] += 1
+                    note = e.get("tz_note")
+                    if note:
+                        tz_notes[str(note)] += 1
+                    p = e.get("path")
+                    if p:
+                        paths.add(str(p))
+                    ino = e.get("inode")
+                    if ino is not None:
+                        inodes.add(_freeze(ino))
+                else:
+                    t = getattr(e, "timestamp", None)
+            except Exception:
+                t = None
+            u = _as_utc(t) if isinstance(t, datetime) else None
+            if u is not None:
+                ts_list.append(u)
+        info["count"] = len(evs)
+        info["timestamped"] = len(ts_list)
+        if ts_list:
+            info["earliest"] = _iso(min(ts_list))
+            info["latest"] = _iso(max(ts_list))
+            info["span_seconds"] = (max(ts_list) - min(ts_list)).total_seconds()
+        else:
+            info["earliest"] = None
+            info["latest"] = None
+            info["span_seconds"] = None
+        info["by_source"] = dict(sources)
+        info["by_kind"] = dict(kinds)
+        info["paths"] = len(paths)
+        info["inodes"] = len(inodes)
+        info["tz_notes"] = dict(tz_notes)
+        if isinstance(timeline, Timeline):
+            info["fat_tz"] = timeline.tz_label()
+        advice = []
+        if info["timestamped"] != info["count"]:
+            advice.append("%d 条事件没有可用的 UTC 时间戳（已计入 count，未参与"
+                          "最早/最晚）" % (info["count"] - info["timestamped"]))
+        if tz_notes:
+            advice.append("%d 种 tz_note：这些时间依赖时区/纪元推断，出报告时必须"
+                          "随附说明" % len(tz_notes))
+        unknown = sources.get("未知", 0)
+        if unknown:
+            advice.append("%d 条事件来源为「未知」，无法追溯解析模块" % unknown)
         if not evs:
-            return (None, None)
-        return (evs[0], evs[-1])
+            advice.append("空时间线：没有任何事件")
+        info["notes"] = advice
+        info["ok"] = True
+    except Exception as exc:  # pragma: no cover - 兜底
+        info["error"] = "%s: %s" % (type(exc).__name__, exc)
+    return info
 
 
 # ============================================================
 # 自检
 # ============================================================
+
+class _Checker(object):
+    def __init__(self):
+        self.total = 0
+        self.failed = 0
+        self.failures = []
+
+    def check(self, label, cond, extra=""):
+        self.total += 1
+        if cond:
+            print("  PASS %-2d %s" % (self.total, label))
+        else:
+            self.failed += 1
+            self.failures.append(label)
+            print("  FAIL %-2d %s   [%s]" % (self.total, label, extra))
+        return bool(cond)
+
+    def eq(self, label, got, want):
+        return self.check(label, got == want, "got=%r want=%r" % (got, want))
+
+
 def _selftest():
-    """合成数据自检：时间换算 / 适配器 / 聚合 / 导出回读"""
+    import shutil
     import tempfile
 
-    ok = []
-
-    # ---------- 1. 6 种时间戳换算 ----------
-    assert from_filetime(0) == datetime.datetime(1601, 1, 1, tzinfo=_UTC)
-    assert from_filetime(116444736000000000) == datetime.datetime(1970, 1, 1, tzinfo=_UTC)
-    assert from_filetime(132223104000000000) == datetime.datetime(2020, 1, 1, tzinfo=_UTC)
-    assert from_filetime(116444736010000000) == \
-        datetime.datetime(1970, 1, 1, 0, 0, 1, tzinfo=_UTC)
-    # FILETIME 的 100ns 精度：微秒向下取整
-    assert from_filetime(116444736000001234) == \
-        datetime.datetime(1970, 1, 1, 0, 0, 0, 123, tzinfo=_UTC)
-    ok.append("FILETIME")
-
-    assert from_unix(0) == datetime.datetime(1970, 1, 1, tzinfo=_UTC)
-    assert from_unix(1577836800) == datetime.datetime(2020, 1, 1, tzinfo=_UTC)
-    assert from_unix(-86400) == datetime.datetime(1969, 12, 31, tzinfo=_UTC)
-    # 时区偏移：墙钟 08:00 +08 -> 00:00 UTC
-    assert from_unix(1577836800, tz_offset_hours=8) == \
-        datetime.datetime(2019, 12, 31, 16, 0, tzinfo=_UTC)
-    ok.append("Unix")
-
-    assert from_hfs(2082844800) == datetime.datetime(1970, 1, 1, tzinfo=_UTC)
-    assert from_hfs(3660681600) == datetime.datetime(2020, 1, 1, tzinfo=_UTC)
-    assert from_hfs(0) == datetime.datetime(1904, 1, 1, tzinfo=_UTC)
-    ok.append("HFS")
-
-    assert from_apfs_ns(1577836800 * 10 ** 9) == \
-        datetime.datetime(2020, 1, 1, tzinfo=_UTC)
-    assert from_apfs_ns(1577836800123456789) == \
-        datetime.datetime(2020, 1, 1, 0, 0, 0, 123456, tzinfo=_UTC)
-    ok.append("APFS ns")
-
-    # 2020-01-01 12:34:56 的 DOS 字：date=20513 time=25692
-    fat_dt, fat_assumed = from_fat(20513, 25692, with_flag=True)
-    assert fat_dt == datetime.datetime(2020, 1, 1, 12, 34, 56, tzinfo=_UTC)
-    assert fat_assumed is True
-    # 2 秒精度：秒位只能是偶数
-    assert from_fat(20513, 25692).second % 2 == 0
-    # 32 位打包形态
-    assert from_fat((20513 << 16) | 25692) == fat_dt
-    # 给了时区就不再是「假定」
-    _, assumed_cn = from_fat(20513, 25692, tz_offset_hours=8, with_flag=True)
-    assert assumed_cn is False
-    assert from_fat(20513, 25692, tz_offset_hours=8) == \
-        datetime.datetime(2020, 1, 1, 4, 34, 56, tzinfo=_UTC)
-    ok.append("FAT (tz_assumed=True)")
-
-    assert from_ext4(1577836800, 0) == datetime.datetime(2020, 1, 1, tzinfo=_UTC)
-    assert from_ext4(1577836800, 999999999) == \
-        datetime.datetime(2020, 1, 1, 0, 0, 0, 999999, tzinfo=_UTC)
-    assert from_ext4(1577836800, 500000000).microsecond == 500000
-    ok.append("ext4 (sec+nsec)")
-
-    # 越界与非法输入必须拒绝，不能静默给出假时间
-    for bad in (lambda: from_fat(0, 0), lambda: from_ext4(0, 10 ** 9),
-                lambda: from_filetime("x")):
-        try:
-            bad()
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("非法时间戳未被拒绝")
-    ok.append("非法输入拒绝")
-
-    # ---------- 2. from_fs ----------
-    class _FakeFatEntry(object):
-        __module__ = "mkit.fat"
-        __slots__ = ("name", "size", "mtime", "ctime", "atime", "deleted", "is_dir")
-
-        def __init__(self, **kw):
-            for k in self.__slots__:
-                setattr(self, k, kw.get(k))
-
-    class _FakeXfsEntry(object):
-        __module__ = "mkit.xfs"
-        __slots__ = ("name", "inode", "size", "mtime", "deleted", "is_dir")
-
-        def __init__(self, **kw):
-            for k in self.__slots__:
-                setattr(self, k, kw.get(k))
-
-    class _FakeFs(object):
-        def __init__(self, items):
-            self.items = items
-
-        def walk(self):
-            for p, e in self.items:
-                yield p, e
-
-    fs = _FakeFs([
-        ("/DOC/报告.txt", _FakeFatEntry(
-            name="报告.txt", size=1024, is_dir=False, deleted=False,
-            mtime="2020-01-02 03:04:05", ctime="2020-01-01 00:00:00", atime=None)),
-        ("/DOC/old.log", _FakeFatEntry(
-            name="old.log", size=64, is_dir=False, deleted=True,
-            mtime="2020-01-03 00:00:00", ctime=None, atime=None)),
-        ("/xfs/a.bin", _FakeXfsEntry(
-            name="a.bin", inode=77, size=8, mtime=1577836800, deleted=False, is_dir=False)),
-    ])
-    fs_events = from_fs(fs)
-    # FAT: ctime->create, mtime->modify；已删除条目默认保留（deleted 标在 detail）
-    assert len(fs_events) == 4, [e.action for e in fs_events]
-    actions = sorted(e.action for e in fs_events)
-    assert actions == ["create", "modify", "modify", "modify"], actions
-    fat_c = [e for e in fs_events if e.source == "fat" and e.action == "create"]
-    assert len(fat_c) == 1
-    assert fat_c[0].ts == datetime.datetime(2020, 1, 1, tzinfo=_UTC)
-    assert fat_c[0].tz_assumed is True            # FAT 无时区，必须标注
-    assert fat_c[0].inode is None
-    assert fat_c[0].artifact == "dirent"
-    assert "1024B" in fat_c[0].detail
-    assert any("deleted" in e.detail for e in fs_events)
-    assert len(from_fs(fs, kinds=("create",))) == 1
-    assert len(from_fs(fs, include_deleted=False)) == 3
-    # 给了时区偏移，FAT 时间整体前移 8 小时
-    shifted = from_fs(fs, kinds=("create",), tz_offset_hours=8)
-    assert shifted[0].ts == datetime.datetime(2019, 12, 31, 16, 0, tzinfo=_UTC)
-    assert shifted[0].tz_assumed is False
-    ok.append("from_fs (FAT/XFS/时区/kinds/已删除)")
-
-    # ---------- 3. from_regf ----------
-    class _FakeKey(object):
-        __slots__ = ("name", "_parent", "offset", "timestamp", "_subs")
-
-        def __init__(self, name, offset, ts, parent=None):
-            self.name = name
-            self._parent = parent
-            self.offset = offset
-            self.timestamp = ts
-            self._subs = []
-
-        @property
-        def path(self):
-            return (self._parent.path + "\\" + self.name) if self._parent else self.name
-
-        def subkeys(self):
-            return list(self._subs)
-
-    class _FakeHive(object):
-        def __init__(self, root):
-            self._root = root
-
-        def root(self):
-            return self._root
-
-    hk = _FakeKey("ROOT", 0x20, datetime.datetime(2020, 6, 1, tzinfo=_UTC))
-    run = _FakeKey("Run", 0x40, datetime.datetime(2020, 6, 2, 5, tzinfo=_UTC), hk)
-    mu = _FakeKey("Mu", 0x60, datetime.datetime(2020, 6, 2, 6, tzinfo=_UTC), hk)
-    empty = _FakeKey("NoTime", 0x80, None, hk)
-    hk._subs = [run, mu, empty]
-    reg_events = from_regf(_FakeHive(hk))
-    assert len(reg_events) == 3, len(reg_events)      # NoTime 无时间 -> 跳过
-    assert reg_events[0].source == "regf"
-    assert reg_events[0].artifact == "LastWriteTime"
-    assert reg_events[0].action == "modify"
-    assert any(e.path == "ROOT\\Run" for e in reg_events)
-    assert len(from_regf(hk, include_root=False)) == 2
-    assert from_regf(hk, max_depth=0)[0].path == "ROOT"
-    ok.append("from_regf (LastWriteTime/深度/无时间跳过)")
-
-    # ---------- 4. Timeline：排序 / 去重 / filter / stats / heatmap / gaps ----------
-    base = 1577836800
-    tl = Timeline()
-    tl.add(Event(from_unix(base), base, "ntfs", "STANDARD_INFORMATION",
-                 "/a.txt", 42, "create", "in-use 10B"))
-    tl.add(Event(from_unix(base), base, "ntfs", "STANDARD_INFORMATION",
-                 "/a.txt", 42, "create", "in-use 10B"))       # 完全重复
-    tl.add(Event(from_unix(base + 3600), base + 3600, "ntfs", "$FILE_NAME",
-                 "/b.txt", 43, "modify", "ns=Win32"))
-    tl.add(Event(from_unix(base + 3 * 86400), base + 3 * 86400, "regf",
-                 "LastWriteTime", "HKLM\\SOFTWARE", None, "modify", ""))
-    tl.add(Event(from_unix(base + 3 * 86400 + 60), base + 3 * 86400 + 60, "evtx",
-                 "EventRecordID", "Security.evtx", None, "logon", "4624"))
-
-    evs = tl.events()
-    assert len(evs) == 4, len(evs)                     # 去重掉 1 条
-    assert len(tl.events(dedup=False)) == 5
-    assert len(Timeline(tl.events(), dedup=False).events()) == 4  # events() 已去重
-    assert [e.action for e in evs] == ["create", "modify", "modify", "logon"]
-    assert evs[0].ts <= evs[-1].ts
-    assert evs[0].path == "/a.txt"
-    assert len(tl) == 5
-    assert tl.sources() == ["evtx", "ntfs", "regf"]
-
-    assert len(tl.filter(source="ntfs").events()) == 2
-    assert len(tl.filter(source=["regf", "evtx"]).events()) == 2
-    assert len(tl.filter(action="create").events()) == 1
-    assert len(tl.filter(path_contains="B.TXT").events()) == 1     # 大小写不敏感
-    assert len(tl.filter(start=from_unix(base + 7200)).events()) == 2
-    assert len(tl.filter(end=from_unix(base + 3600)).events()) == 2
-    assert len(tl.filter(start=from_unix(base), end=from_unix(base + 3600)).events()) == 2
-    assert len(tl.filter(path_contains="不存在").events()) == 0
-
-    st = tl.stats()
-    assert st["total"] == 4
-    assert st["by_source"] == {"evtx": 1, "ntfs": 2, "regf": 1}, st["by_source"]
-    assert st["by_action"] == {"create": 1, "logon": 1, "modify": 2}, st["by_action"]
-    assert st["by_day"] == {"2020-01-01": 2, "2020-01-04": 2}, st["by_day"]
-    # 跨度为 3 天 + 60 秒（最后一条比整 3 天晚 1 分钟）
-    assert abs(st["span_hours"] - 72.0167) < 0.01, st["span_hours"]
-    assert abs(st["span_days"] - 3.0007) < 0.01, st["span_days"]
-    assert st["start"].startswith("2020-01-01T00:00:00")
-    assert st["end"].startswith("2020-01-04T00:01:00")
-    assert st["tz_assumed"] == 0
-
-    hm = tl.heatmap()
-    assert hm == [("2020-01-01", 2), ("2020-01-04", 2)], hm
-    assert len(tl.heatmap("hour")) == 3
-    assert tl.heatmap("month") == [("2020-01", 4)]
-    assert tl.heatmap("week")[0][0].startswith("2020-W")
+    # 自检里有中文标签：把 stdout 固定成 UTF-8，避免在 cp936 控制台下乱码
+    # （只影响本函数内的输出，不改库行为）。
     try:
-        tl.heatmap("year")
-    except ValueError:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
         pass
+
+    c = _Checker()
+    T0 = datetime(2020, 1, 1, tzinfo=UTC)
+
+    # ---------- 1. FILETIME ----------
+    print("[1] from_filetime 已知值 / 往返")
+    ft = 116444736000000000
+    d = from_filetime(ft)
+    c.eq("from_filetime(116444736000000000) == 1970-01-01T00:00Z", d,
+         datetime(1970, 1, 1, tzinfo=UTC))
+    c.check("返回值是 tz-aware UTC", d is not None and d.tzinfo is not None
+            and d.utcoffset() == timedelta(0))
+    c.eq("to_filetime 往返一致", to_filetime(d), ft)
+    # datetime 只有微秒精度：FILETIME 的 100ns 低位必然被截断。
+    # 这是 Python datetime 的硬限制，本模块不做静默补偿 —— 原值仍完整保存在
+    # TimelineEvent["raw_time"] 里，所以取证上不会丢信息。
+    d2 = from_filetime(116444736000000001)
+    c.eq("+1 tick(100ns) 被截断到微秒（已知限制，原值留在 raw_time）",
+         to_filetime(d2), ft)
+    c.check("from_filetime 保留微秒级精度（1ms -> 10000 tick）",
+            to_filetime(from_filetime(ft + 10000)) == ft + 10000)
+
+    # ---------- 2. Unix 四种单位 ----------
+    print("[2] from_unix s/ms/us/ns")
+    want = datetime(2020, 9, 13, 12, 26, 40, tzinfo=UTC)
+    s = from_unix(1600000000)
+    ms = from_unix(1600000000000, "ms")
+    us = from_unix(1600000000000000, "us")
+    ns = from_unix(1600000000000000000, "ns")
+    c.eq("unit=s", s, want)
+    c.eq("unit=ms", ms, want)
+    c.eq("unit=us", us, want)
+    c.eq("unit=ns", ns, want)
+    c.check("ms 与 s 结果一致", ms == s)
+    c.check("四种单位互相一致", s == ms == us == ns)
+
+    # ---------- 3. HFS 纪元 + 时区 ----------
+    print("[3] from_hfs 1904 纪元 / 时区语义")
+    pop_notes()
+    h0 = from_hfs(0)
+    c.eq("from_hfs(0) 未指定 tz -> 1904-01-01T00:00Z", h0,
+         datetime(1904, 1, 1, tzinfo=UTC))
+    n_hfs = pop_notes()
+    c.check("未指定 tz 时 note 写明按 UTC 处理",
+            any("按 UTC 处理" in n for n in n_hfs), n_hfs)
+
+    tl_utc = Timeline()
+    ev_utc = tl_utc.add(0, "hfs", "created", path="\\$MFT")
+    tl_bj = Timeline(fat_tz="+08:00")
+    ev_bj = tl_bj.add(0, "hfs", "created", path="\\$MFT")
+    c.eq("Timeline(fat_tz='+08:00') 下 HFS 0 -> 1903-12-31T16:00Z", ev_bj["timestamp"],
+         datetime(1903, 12, 31, 16, 0, tzinfo=UTC))
+    c.check("给 tz 与不给 tz 相差 8 小时",
+            abs((ev_bj["timestamp"] - ev_utc["timestamp"]).total_seconds())
+            == 8 * 3600,
+            (ev_utc["timestamp"], ev_bj["timestamp"]))
+    c.check("事件 tz_note 写明时区推断（默认那条写 UTC）",
+            bool(ev_utc["tz_note"]) and "UTC" in ev_utc["tz_note"],
+            ev_utc["tz_note"])
+    c.check("事件 tz_note 写明时区推断（+08:00 那条写 +08:00）",
+            bool(ev_bj["tz_note"]) and "+08:00" in ev_bj["tz_note"],
+            ev_bj["tz_note"])
+    iana = from_hfs(0, "Asia/Shanghai")
+    if iana is None:
+        c.check("IANA 名不可用（缺 tzdata）-> None + note（不静默）",
+                any("Asia/Shanghai" in n for n in pop_notes()))
     else:
-        raise AssertionError("heatmap 未拒绝非法 by")
+        c.check("IANA 名可用 -> 结果落在 1904 附近且 note 写了时区",
+                abs((iana - datetime(1904, 1, 1, tzinfo=UTC)).total_seconds())
+                < 86400, iana)
+        pop_notes()
+    fat_ev = Timeline().add((2020, 1, 2, 3, 4, 6), "fat", "modified", path="\\A.TXT")
+    c.check("FAT 元组形式 + 未给 tz -> note 为规定文案",
+            fat_ev["tz_note"] and "FAT 本地时间按 UTC 处理（未指定时区）"
+            in fat_ev["tz_note"], fat_ev["tz_note"])
+    c.eq("FAT (2020,1,2,3,4,6) -> 2020-01-02T03:04:06Z", fat_ev["timestamp"],
+         datetime(2020, 1, 2, 3, 4, 6, tzinfo=UTC))
 
-    gp = tl.gaps(min_hours=24)
-    assert len(gp) == 1, gp
-    assert gp[0]["hours"] == 71.0, gp[0]["hours"]     # 3d - 1h
-    assert gp[0]["before"] == "/b.txt"
-    assert gp[0]["after"] == "HKLM\\SOFTWARE"
-    assert tl.gaps(min_hours=100) == []
-    assert Timeline().gaps() == []
-    ok.append("Timeline 排序/去重/filter/stats/heatmap/gaps")
+    # ---------- 4. Cocoa / Chrome ----------
+    print("[4] from_cocoa / from_chrome")
+    c.eq("from_cocoa(0) == 2001-01-01T00:00Z", from_cocoa(0),
+         datetime(2001, 1, 1, tzinfo=UTC))
+    c.eq("from_chrome(11644473600000000) == 1970-01-01T00:00Z",
+         from_chrome(11644473600000000), datetime(1970, 1, 1, tzinfo=UTC))
+    c.eq("from_cocoa(1e9) 精度保留", from_cocoa(1000000000),
+         datetime(2032, 9, 9, 1, 46, 40, tzinfo=UTC))
 
-    # ---------- 5. 导出落盘 + 回读 ----------
-    tmp = tempfile.mkdtemp(prefix="esk_tl_")
+    # ---------- 5. ISO ----------
+    print("[5] from_iso 带/不带时区")
+    pop_notes()
+    a = from_iso("2023-05-01T12:00:00+08:00")
+    c.eq("带偏移的 ISO -> UTC", a, datetime(2023, 5, 1, 4, 0, tzinfo=UTC))
+    na = pop_notes()
+    c.check("带时区时 note 写明已换算", any("偏移" in n for n in na), na)
+    pop_notes()
+    b = from_iso("2023-05-01 12:00:00")
+    c.eq("无时区 ISO -> 按 UTC", b, datetime(2023, 5, 1, 12, 0, tzinfo=UTC))
+    nb = pop_notes()
+    c.check("无时区时 note 写明按 UTC", any("不带时区" in n for n in nb), nb)
+    c.eq("Z 后缀可解析", from_iso("2023-05-01T00:00:00Z"),
+         datetime(2023, 5, 1, tzinfo=UTC))
+    c.check("超 6 位小数被截断而不报错",
+            from_iso("2023-05-01T00:00:00.1234567Z")
+            == datetime(2023, 5, 1, 0, 0, 0, 123456, tzinfo=UTC))
+
+    # ---------- 6. 边界 ----------
+    print("[6] 边界：不抛、返回 None、不静默纠正")
+    pop_notes()
+
+    def _no_raise(fn, *args):
+        try:
+            return True, fn(*args)
+        except Exception as exc:
+            return False, exc
+
+    ok, v = _no_raise(from_filetime, -1)
+    c.check("from_filetime(-1) -> None 且不抛", ok and v is None, v)
+    ok, v = _no_raise(from_unix, 2 ** 63)
+    c.check("from_unix(2**63) -> None 且不抛", ok and v is None, v)
+    ok, v = _no_raise(from_unix, 10 ** 12)
+    c.check("from_unix(1e12)（年份约 33658）-> None 且不抛", ok and v is None, v)
+    ok, v = _no_raise(from_filetime, 10 ** 20)
+    c.check("from_filetime(1e20) 溢出 -> None 且不抛", ok and v is None, v)
+    ok, v = _no_raise(from_hfs, -(10 ** 15))
+    c.check("from_hfs 极大负数 -> None 且不抛", ok and v is None, v)
+    ok, v = _no_raise(from_fat, (2020, 13, 40, 25, 61, 61))
+    c.check("from_fat 非法月/日/时 -> None 且不抛", ok and v is None, v)
+    dt_g, note_g = from_any("garbage")
+    c.check("from_any('garbage') -> (None, 非空说明)",
+            dt_g is None and bool(note_g), (dt_g, note_g))
+    bnd = pop_notes()
+    c.check("边界失败都有 note，且写明不静默纠正",
+            any("不静默纠正" in n or "按无效处理" in n for n in bnd), bnd)
+
+    # ---------- 7. add / sorted / 时间窗 ----------
+    print("[7] add / sorted / events 时间窗")
+    tl = Timeline()
+    tl.add(T0 + timedelta(hours=2), "ntfs:$STANDARD_INFORMATION", "modified",
+           path="C:\\a.txt", detail={"orig": "C:\\中文\\文件.txt"})
+    tl.add(T0, "usn", "usn", path="C:\\b.txt")
+    tl.add(T0 + timedelta(hours=1), "ext4", "created", inode=42)
+    order = [e["kind"] for e in tl.sorted()]
+    c.eq("sorted() 按时间升序", order, ["usn", "created", "modified"])
+    c.eq("events() 全量 3 条", len(tl.events()), 3)
+    win = tl.events(start=T0, end=T0 + timedelta(minutes=90))
+    c.eq("时间窗 [T0, T0+90min] 命中 2 条", len(win), 2)
+    c.check("时间窗过滤结果正确", [e["kind"] for e in win] == ["usn", "created"])
+    c.eq("source 归一（si 写法）", tl.sorted()[2]["source"],
+         "ntfs:$STANDARD_INFORMATION")
+    c.eq("kind 归一（mft_change -> changed）",
+         normalize_kind("mft_change"), "changed")
+
+    # ---------- 8. dedup ----------
+    print("[8] dedup 去重")
+    base = datetime(2021, 1, 1, tzinfo=UTC)
+    d1 = Timeline()
+    d1.add(base, "usn", "usn", path="x")
+    d1.add(base, "usn", "usn", path="x")
+    d1.add(base + timedelta(seconds=5), "usn", "usn", path="x")
+    r = d1.dedup(window_seconds=0)
+    c.eq("dedup(0) 去掉 1 条完全重复", r, 1)
+    c.eq("dedup(0) 后剩 2 条", len(d1.events()), 2)
+
+    d2 = Timeline()
+    d2.add(base, "usn", "usn", path="y")
+    d2.add(base + timedelta(milliseconds=400), "usn", "usn", path="y")
+    d2.add(base + timedelta(seconds=30), "usn", "usn", path="y")
+    r0 = d2.dedup(window_seconds=0)
+    c.eq("dedup(0) 不去掉仅时间不同的记录", r0, 0)
+    r1 = d2.dedup(window_seconds=1)
+    c.eq("dedup(1) 去掉 1 秒内重复 1 条", r1, 1)
+    c.eq("dedup(1) 后剩 2 条", len(d2.events()), 2)
+
+    # ---------- 9. stats ----------
+    print("[9] stats")
+    st = tl.stats()
+    c.eq("count == 3", st["count"], 3)
+    c.eq("earliest 正确", st["earliest"], T0)
+    c.eq("latest 正确", st["latest"], T0 + timedelta(hours=2))
+    c.eq("span_seconds == 7200", st["span_seconds"], 7200.0)
+    c.eq("by_source['usn'] == 1", st["by_source"].get("usn"), 1)
+    c.eq("by_source['ext4'] == 1", st["by_source"].get("ext4"), 1)
+    c.eq("by_kind['modified'] == 1", st["by_kind"].get("modified"), 1)
+    c.eq("with_inode == 1", st["with_inode"], 1)
+    c.eq("path_count == 2", st["path_count"], 2)
+    e_st = Timeline().stats()
+    c.check("空时间线 stats 不抛且 count 为 0",
+            e_st["count"] == 0 and e_st["earliest"] is None)
+
+    # ---------- 10. gaps ----------
+    print("[10] gaps 时间空洞")
+    tlg = Timeline()
+    tlg.add(T0, "usn", "usn")
+    tlg.add(T0 + timedelta(seconds=10), "usn", "usn")
+    tlg.add(T0 + timedelta(seconds=10) + timedelta(hours=2), "usn", "usn")
+    g = tlg.gaps(threshold_seconds=3600)
+    c.eq("gaps(3600) 找到 1 个空洞", len(g), 1)
+    c.eq("空洞长度 7200 秒", g[0]["seconds"], 7200.0)
+    c.eq("空洞起点正确", g[0]["start"], T0 + timedelta(seconds=10))
+    c.eq("阈值 8000 秒时无空洞", len(tlg.gaps(threshold_seconds=8000)), 0)
+
+    # ---------- 11. bursts ----------
+    print("[11] bursts 密集活动")
+    tlb = Timeline()
+    for i in range(6):
+        tlb.add(T0 + timedelta(seconds=5 * i), "usn", "usn", path="p%d" % i)
+    tlb.add(T0 + timedelta(hours=3), "usn", "usn", path="lonely")
+    bs = tlb.bursts(window_seconds=60, min_events=5)
+    c.eq("bursts(60, 5) 找到 1 段", len(bs), 1)
+    c.eq("该段 6 条", bs[0]["count"], 6)
+    c.eq("该段跨度 25 秒", bs[0]["span_seconds"], 25.0)
+    c.eq("min_events=7 时无密集段", len(tlb.bursts(window_seconds=60, min_events=7)), 0)
+
+    # ---------- 12. CSV / JSON ----------
+    print("[12] to_csv（BOM）/ to_json（可 load）/ 中文路径")
+    tmp = tempfile.mkdtemp(prefix="mkit_timeline_")
     try:
-        csv_path = os.path.join(tmp, "timeline.csv")
-        jsonl_path = os.path.join(tmp, "timeline.jsonl")
-        db_path = os.path.join(tmp, "timeline.db")
-
-        assert tl.to_csv(csv_path) == 4
-        # BOM 必须存在（Excel 中文不乱码）
-        with open(csv_path, "rb") as f:
-            head_bytes = f.read(3)
-        assert head_bytes == b"\xef\xbb\xbf", head_bytes
-        with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
-            rows = list(csv.DictReader(f))
-        assert len(rows) == 4
-        assert list(rows[0].keys()) == list(EVENT_FIELDS)
-        assert rows[0]["ts"] == "2020-01-01 00:00:00"
-        assert rows[0]["source"] == "ntfs"
-        assert rows[0]["inode"] == "42"
-
-        back = from_csv(csv_path)
-        assert len(back) == 4, len(back)
-        assert back[0].ts == tl.events()[0].ts
-        assert back[0].ts_raw == str(base)
-        assert back[0].inode == 42 and isinstance(back[0].inode, int)
-        assert back[0].action == "create"
-        assert [e.ts for e in back] == [e.ts for e in tl.events()]
-
-        assert tl.to_jsonl(jsonl_path) == 4
-        with open(jsonl_path, "r", encoding="utf-8") as f:
-            lines = [ln for ln in f.read().splitlines() if ln.strip()]
-        assert len(lines) == 4
-        assert json.loads(lines[0])["source"] == "ntfs"
-        back2 = from_json(jsonl_path)
-        assert len(back2) == 4
-        assert back2[0].ts == back[0].ts
-        assert back2[0].path == "/a.txt"
-
-        assert tl.to_sqlite(db_path) == 4
-        con = sqlite3.connect(db_path)
-        try:
-            cur = con.cursor()
-            cur.execute("SELECT COUNT(*) FROM events")
-            assert cur.fetchone()[0] == 4
-            cur.execute("SELECT ts, source, action FROM events ORDER BY ts_us LIMIT 1")
-            first = cur.fetchone()
-            assert first == ("2020-01-01T00:00:00+00:00", "ntfs", "create"), first
-            cur.execute("SELECT COUNT(*) FROM events WHERE action = ?", ("modify",))
-            assert cur.fetchone()[0] == 2
-            cur.execute("SELECT name FROM sqlite_master WHERE type='index'")
-            idx = {r[0] for r in cur.fetchall()}
-            for want in ("idx_events_ts", "idx_events_source",
-                         "idx_events_action", "idx_events_path"):
-                assert want in idx, (want, idx)
-        finally:
-            con.close()
-        ok.append("导出 CSV(utf-8-sig)/JSONL/SQLite + 回读")
-
-        # ---------- 6. 自定义列名（中文表头）导入 ----------
-        z_path = os.path.join(tmp, "中文列.csv")
-        with open(z_path, "w", encoding="utf-8-sig", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(["时间", "来源", "痕迹", "路径", "动作", "说明"])
-            w.writerow(["2020-05-01 08:00:00", "hfs", "catalog",
-                        "/用户/桌面/笔记.txt", "create", "中文路径"])
-        z = from_csv(z_path, columns={
-            "ts": "时间", "source": "来源", "artifact": "痕迹",
-            "path": "路径", "action": "动作", "detail": "说明"})
-        assert len(z) == 1, z
-        assert z[0].ts == datetime.datetime(2020, 5, 1, 8, tzinfo=_UTC)
-        assert z[0].source == "hfs"
-        assert z[0].path == "/用户/桌面/笔记.txt"
-        assert z[0].detail == "中文路径"
-        ok.append("from_csv 自定义列名（中文表头 / BOM）")
-
-        # ---------- 7. 全链路：from_fs -> Timeline -> CSV ----------
-        chain = Timeline(from_fs(fs, include_deleted=False)
-                         + from_regf(_FakeHive(hk))
-                         + from_csv(csv_path))
-        assert len(chain) == 3 + 3 + 4
-        assert len(chain.events()) == 10
-        c_path = os.path.join(tmp, "chain.csv")
-        assert chain.to_csv(c_path) == 10
-        assert len(from_csv(c_path)) == 10
-        assert chain.stats()["by_source"]["ntfs"] == 2
-        ok.append("全链路 from_fs+from_regf+from_csv -> Timeline -> CSV")
+        sub = os.path.join(tmp, "时间线导出目录")
+        csv_p = os.path.join(sub, "时间线.csv")
+        json_p = os.path.join(sub, "时间线.json")
+        tl.to_csv(csv_p)
+        tl.to_json(json_p)
+        with open(csv_p, "rb") as fh:
+            head = fh.read(3)
+        c.eq("CSV 以 UTF-8 BOM 开头", head, b"\xef\xbb\xbf")
+        with open(csv_p, encoding="utf-8-sig", newline="") as fh:
+            rows = list(csv.reader(fh))
+        c.eq("CSV 行数 = 事件数 + 表头", len(rows), 3 + 1)
+        c.eq("CSV 表头正确", tuple(rows[0]), Timeline._CSV_HEADER)
+        c.check("CSV 里中文 detail 无损",
+                any("文件.txt" in cell for row in rows[1:] for cell in row))
+        with open(json_p, encoding="utf-8") as fh:
+            blob = json.load(fh)
+        c.eq("JSON count 字段正确", blob["count"], 3)
+        c.eq("JSON events 条数正确", len(blob["events"]), 3)
+        c.check("JSON 时间戳为 Z 结尾 ISO",
+                blob["events"][0]["timestamp"].endswith("Z"),
+                blob["events"][0]["timestamp"])
+        c.check("中文文件名路径无损",
+                os.path.exists(csv_p) and os.path.exists(json_p))
     finally:
-        for name in os.listdir(tmp):
-            try:
-                os.remove(os.path.join(tmp, name))
-            except OSError:
-                pass
-        try:
-            os.rmdir(tmp)
-        except OSError:
-            pass
+        shutil.rmtree(tmp, ignore_errors=True)
 
-    print("时间戳换算：")
-    print("  FILETIME 116444736000000000 ->", from_filetime(116444736000000000).isoformat())
-    print("  Unix     1577836800          ->", from_unix(1577836800).isoformat())
-    print("  HFS      3660681600          ->", from_hfs(3660681600).isoformat())
-    print("  APFS ns  1577836800123456789 ->", from_apfs_ns(1577836800123456789).isoformat())
-    print("  FAT      0x5021/0x645C       ->", from_fat(20513, 25692).isoformat(),
-          "(tz_assumed)")
-    print("  ext4     1577836800+999999999->", from_ext4(1577836800, 999999999).isoformat())
-    print("  UTC+8 墙钟 1577836800        ->",
-          from_unix(1577836800, tz_offset_hours=8).isoformat())
-    print("自检项：", " / ".join(ok))
-    print("Timeline：%d 条（去重后 %d），跨度 %.1f 小时，%d 个空档"
-          % (len(tl), len(tl.events()), st["span_hours"], len(gp)))
-    print("全部自检通过：%d/%d" % (len(ok), len(ok)))
+    # ---------- 13. filter ----------
+    print("[13] filter 不改原对象")
+    before_len = len(tl.events())
+    snapshot = [(e["timestamp"], e["source"], e["kind"], e["path"],
+                 e["tz_note"], _freeze(e["detail"])) for e in tl.events()]
+    f_src = tl.filter(sources=["usn"])
+    f_kind = tl.filter(kinds=["modified"])
+    f_pat = tl.filter(pattern=r"a\.txt")
+    c.eq("filter(sources=['usn']) 命中 1 条", len(f_src.events()), 1)
+    c.eq("filter(kinds=['modified']) 命中 1 条", len(f_kind.events()), 1)
+    c.eq("filter(pattern='a\\.txt') 命中 1 条", len(f_pat.events()), 1)
+    c.check("filter 返回新 Timeline 对象", isinstance(f_src, Timeline)
+            and f_src is not tl)
+    c.eq("原 Timeline 条数未变", len(tl.events()), before_len)
+    after = [(e["timestamp"], e["source"], e["kind"], e["path"],
+              e["tz_note"], _freeze(e["detail"])) for e in tl.events()]
+    c.check("原 Timeline 内容逐字段未变", snapshot == after)
+    c.check("filter 结果与原对象不共享 detail dict",
+            f_src.events()[0]["detail"] is not tl.events()[1]["detail"])
+
+    # ---------- 14. merge ----------
+    print("[14] merge")
+    m1 = Timeline()
+    m1.add(T0, "usn", "usn", path="m1a")
+    m1.add(T0 + timedelta(seconds=10), "usn", "usn", path="m1b")
+    m2 = Timeline(fat_tz="+08:00")
+    m2.add(T0 + timedelta(seconds=5), "fat", "modified", path="m2a")
+    m2.add(T0 + timedelta(seconds=20), "fat", "created", path="m2b")
+    mm = merge(m1, m2)
+    c.eq("merge 后 4 条", len(mm.events()), 4)
+    got = [e["path"] for e in mm.sorted()]
+    c.check("merge 后时间序正确", got == ["m1a", "m2a", "m1b", "m2b"], got)
+    c.check("merge 不影响输入时间线",
+            len(m1.events()) == 2 and len(m2.events()) == 2)
+    c.check("merge 继承 fat_tz（取第一个非 None）", mm.fat_tz == "+08:00", mm.fat_tz)
+
+    # ---------- 15. describe ----------
+    print("[15] describe 容错")
+    dsum = describe(tl)
+    c.check("describe(Timeline) 返回 dict 且 ok", isinstance(dsum, dict)
+            and dsum.get("ok") is True, dsum.get("error"))
+    c.eq("describe 计数正确", dsum["count"], 3)
+    empty = describe(Timeline())
+    c.check("describe(空) 不抛且 count=0", empty.get("ok") is True
+            and empty["count"] == 0, empty)
+    none_d = describe(None)
+    c.check("describe(None) 不抛并给出 error", isinstance(none_d, dict)
+            and none_d.get("ok") is False and "error" in none_d)
+
+    class _Junk(object):
+        _events = [{"timestamp": None}, {"source": "x"}, object()]
+
+    try:
+        jd = describe(_Junk())
+        ok_junk = isinstance(jd, dict) and "count" in jd
+    except Exception as exc:
+        ok_junk = False
+        jd = repr(exc)
+    c.check("describe(畸形对象) 不抛", ok_junk, jd)
+    c.check("describe 的 notes 字段恒为 list", isinstance(dsum.get("notes"), list),
+            dsum.get("notes"))
+    d_tz = describe(tl_utc)  # 这条时间线的事件带 tz_note（HFS 默认推断）
+    c.check("describe 对 tz_note 给出提示",
+            any("tz_note" in s for s in d_tz.get("notes") or []),
+            d_tz.get("notes"))
+
+    print("")
+    print("== 自检汇总：%d 条断言，PASS %d，FAIL %d =="
+          % (c.total, c.total - c.failed, c.failed))
+    if c.failures:
+        for name in c.failures:
+            print("   FAILED: %s" % name)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    _selftest()
+    sys.exit(_selftest())

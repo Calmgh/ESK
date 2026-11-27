@@ -4,7 +4,7 @@
 # ============================================================
 """mkit 包：自研电子数据取证解析工具集。"""
 
-__version__ = "1.7.15"
+__version__ = "1.7.16"
 __author__ = "Calmgh06"
 __watermark__ = "ESK by Calmgh06"
 
@@ -49,6 +49,7 @@ __all__ = [
     "squashfs_v123",
     "tpmseal",
     "vhdx",
+    "autodetect",
 ]
 
 # 模块用途速查
@@ -132,6 +133,7 @@ MODULE_DOC = {
     "squashfs_v123": "SquashFS v1/v2/v3（大端；119 字节超级块、MSB-first 位域、LZMA 之外的压缩抛 NotImplementedError）",
     "tpmseal": "BitLocker TPM 结构（PCR 选择 / TPM2B_PUBLIC / TPM2B_PRIVATE / 保护者类型；**只判定能否离线解开，绝不实现解封**）",
     "vhdx": "VHD（页脚/BAT/位图）与 VHDX（双头+区域表 CRC-32C、元数据、BAT 位域）只读解析；差分父盘链只解析不合并",
+    "autodetect": "镜像自动识别（内置特征表探测 50+ 格式；只探测不解析，zip/docx 等歧义magic标 medium）",
 }
 
 
