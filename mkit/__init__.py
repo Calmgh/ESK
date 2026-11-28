@@ -4,7 +4,7 @@
 # ============================================================
 """mkit 包：自研电子数据取证解析工具集。"""
 
-__version__ = "1.7.16"
+__version__ = "1.7.17"
 __author__ = "Calmgh06"
 __watermark__ = "ESK by Calmgh06"
 
@@ -50,6 +50,15 @@ __all__ = [
     "tpmseal",
     "vhdx",
     "autodetect",
+    "mql",
+    "mql_container",
+    "mql_entropy",
+    "mql_strings",
+    "mql_imports",
+    "mql_bytecode",
+    "mql_opcodes",
+    "mql_crypt",
+    "mql_report",
 ]
 
 # 模块用途速查
@@ -134,6 +143,15 @@ MODULE_DOC = {
     "tpmseal": "BitLocker TPM 结构（PCR 选择 / TPM2B_PUBLIC / TPM2B_PRIVATE / 保护者类型；**只判定能否离线解开，绝不实现解封**）",
     "vhdx": "VHD（页脚/BAT/位图）与 VHDX（双头+区域表 CRC-32C、元数据、BAT 位域）只读解析；差分父盘链只解析不合并",
     "autodetect": "镜像自动识别（内置特征表探测 50+ 格式；只探测不解析，zip/docx 等歧义magic标 medium）",
+    "mql": "EX4/EX5 取证聚合层（容器/熵/字符串IOC/导入/字节码/opcode/加密→鉴定报告）",
+    "mql_container": "EX4/EX5 容器识别与结构（头部/段表/加密标志；偏移为工作假设）",
+    "mql_entropy": "EX4/EX5 熵与加壳·加密的统计信号（阈值为经验值）",
+    "mql_strings": "EX4/EX5 字符串提取 + IOC 八类归类（启发式）",
+    "mql_imports": "EX4/EX5 导入/API 名表 + 危险 API 分级（清单来自公开文档）",
+    "mql_bytecode": "EX4/EX5 代码段切分与指令流（宽度表为占位假设，不反编译）",
+    "mql_opcodes": "opcode 名字表（**真名 0 条**，仅 op_0xNN 占位，无权威性）",
+    "mql_crypt": "EX4/EX5 加密判定 + XOR/RC4 有限解密（真实加密方案未做）",
+    "mql_report": "EX4/EX5 鉴定意见汇总（verdict/facts/iocs/risk/**limits**）",
 }
 
 

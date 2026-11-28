@@ -8,9 +8,11 @@
 [![Deps](https://img.shields.io/badge/required%20deps-1-lightgrey)]()
 [![Author](https://img.shields.io/badge/ESK-Calmgh06-orange)]()
 
-> 版本 1.7.9　｜　Python 3.11+　｜　Windows / Linux / macOS　｜　48 个模块
+> 版本 1.7.17　｜　Python 3.11+　｜　Windows / Linux / macOS　｜　89 个模块
 
 ---
+
+> EX4 / EX5（MetaTrader MQL 程序）取证：`mkit/mql.py` 一条流水线出鉴定意见，底层 8 个专科模块（容器/熵/字符串+ICC/导入危险 API/字节码切分/opcode 表/加密判定/报告）。**无真实样本、不反编译、不解密真实加密 EA。**
 
 ## 为什么有这个东西
 

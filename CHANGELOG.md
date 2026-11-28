@@ -3,6 +3,65 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.7.17] - 2026-11-28
+
+### 新增：EX4 / EX5（MetaTrader 4/5 编译程序）取证
+
+EX4 / EX5 是 MQL4 / MQL5 编译出的**自定义虚拟机字节码**，不是 x86 原生代码，
+所以 capstone 那套反汇编路线对它无效。这 9 个模块按「识别 → 内容 → 代码 →
+保护 → 结论」分层，聚合层 `mql` 串成一条流水线。
+
+- **`mkit/mql_container.py`**（703 行，自检 36 项）—— 容器识别与结构
+  - `probe()` 返回 `ex4` / `ex5` / `mql` / `None`；`analyze()` 给
+    kind/version/build/编译时间/段表/代码·字符串·导入·资源段定位/加密标志
+  - **头部与段表偏移是「ESK-L0」自建模型，非真实格式**；`HEADER_MAGICS`
+    用的是常见说法里的 `EX4\0` / `EX5\0`，未与样本核对
+- **`mkit/mql_entropy.py`**（335 行，8 项）—— 香农熵 + 分块高熵占比 +
+  加壳·加密的统计倾向；阈值（7.5 / 7.0 / 60% / 30%）**全是经验值未标定**
+- **`mkit/mql_strings.py`**（约 492~619 行，7 项）—— ASCII + UTF-16LE 双相位
+  扫描，去重保序；`classify()` 归 8 桶：url/domain/ip/email/symbol/messenger/
+  account/path；UTF-16 有「强信号 + 弱边裁剪 + ASCII 误读过滤」
+- **`mkit/mql_imports.py`**（384 行，11 项）—— 长度前缀表解析（u32/u16 可配）+
+  35 个 MQL 内置 API 名表 + 危险分级（risk 0~3，`WebRequest`/`URLDownloadToFile`/
+  `LoadLibrary`/`DllCall` 等记 3）；**清单来自公开文档而非样本，别名/封装名会漏标**
+- **`mkit/mql_bytecode.py`**（365 行，47 项）—— 代码段切分与指令流导出；
+  `split()` 每条给 offset/opcode/operands/width/known；未知 opcode 按
+  `unknown_width` 前进，不死循环、不越界；**宽度表是栈式 VM 占位假设**
+- **`mkit/mql_opcodes.py`**（311 行，8 项）—— opcode 名字表。
+  **真名条目 0 条**：MQL 字节码编号没有官方文档，网上流传的表互相矛盾且基本是
+  把语言层 `OP_*` 常量猜成字节码，够不上出处，因此一条没登；只有 `0x00~0x0F`
+  十六个 `op_0xNN` 占位（confidence 全 low），其余 240 个 `"unknown"`。
+  `coverage()` 里显式给 `authoritative: False`
+- **`mkit/mql_crypt.py`**（669 行，8 项）—— 加密判定（整体/分块熵 + 明文特征 +
+  头部标志）+ **仅 XOR / RC4（需密钥）**；RC4 过公开向量
+  `BBF316E8D940AF0AD3`。**真实 EX4/EX5 加密方案（AES/RSA/字节码重排/授权绑定）
+  一条都没做**——无资料、无样本，不写猜测式实现
+- **`mkit/mql_report.py`**（520 行，8 项）—— 汇总成
+  verdict / facts / iocs / risk / limits / text；风险评分权重 +3/+2/+2/+1/+1、
+  阈值 5/2 均标注为经验值；**`limits` 强制汇总各节局限，报告自带免责**
+- **`mkit/mql.py`**（聚合层，自检 24 项）—— `examine()` 依次调 7 个专科模块，
+  结果喂给 `mql_report.build()`；**单节抛异常只记 `errors` 与 `limits`，
+  其余节照跑**（自检里有注入故障验证）；`verdict()` / `to_json()` / `describe()`
+
+### 诚实边界（这批最重要的一段，请勿拔高）
+
+1. **本仓库没有任何真实 EX4/EX5 样本。** 全部结论来自「自建模型 + 合成数据自检
+   + 公开资料整理的表与阈值」。
+2. **不反编译、不还原 MQL 源码。** 那需要真实的 opcode 表与样本，两样都没有；
+   `mql_opcodes` 真名为 0，`mql_bytecode` 只能保证「切分确定、可重复、不越界」，
+   **不能声称与真实 VM 指令边界一致**。
+3. **不解密真实加密 EA。** 只支持「已知密钥的 XOR/RC4」，`try_decrypt` 的
+   `ok=True` 仅表示按给定算法算完，不代表「解开了」。
+4. **`mql_container` 对真实文件预期只稳定给出 kind 与 size**，其余字段多为
+   None——因为段表偏移是工作假设。
+5. FEATURES 里这一项标 `[~]`（已实现未实测）：能力在，但没有真实样本验证过。
+
+### 验证
+
+- 8 个专科模块 + 聚合层，各自 `__main__` 自检全部 exit 0（连跑两次），
+  合计 36+8+7+11+47+8+8+8+24 项断言
+- `selftest_all.py` 全模块自检纳入新模块后仍需 0 失败
+
 ## [1.7.16] - 2026-11-27
 
 ### 新增 / 重写

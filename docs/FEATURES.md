@@ -18,6 +18,7 @@
 |---|:---:|:---:|---|
 | RAW / DD / IMG / BIN | ✅ | **[*]** | `image.Image` |
 | E01 / Ex01（EWF） | ✅ | **[*]** | `image.Image` + `ewf` + `ewf_external` |
+| EX4 / EX5（MetaTrader MQL 程序） | ✅ | **[~]** | `mql` 聚合 + 8 个专科模块（容器/熵/字符串+IOC/导入与危险 API/字节码切分/opcode 表/加密判定/报告）；**无真实样本，opcode 真名 0 条，不反编译不解密真实加密 EA** |
 | VMDK（拆分/单文件） | ✅ | **[*]** | `ext/ans_c02vm2.py`、`ext/webvm3_dev.py` |
 | VHD / VHDX | ✅ | **[*]** | `vhdx`（VHD 双页脚+`cxsparse`+BAT+位图，fixed/dynamic/differencing；VHDX 双头与双区域表 CRC-32C、元数据 6 项、BAT 位域；**差分父盘链只解析不合并**，不做 log 重放） |
 | QCOW2 | ✅ | **[*]** | `vdisk.Qcow2`（v2/v3） |
