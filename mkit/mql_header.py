@@ -24,7 +24,14 @@
 头部版本              ``4``, u16 LE        EX5 恒为 113；EX4 74/77 为 113（余 112）
 build                 ``6``, u16 LE        EX4: 2418~2425；EX5: 恒为 6230
 代码页                ``16``, u32 LE       恒为 1252（Windows-1252）—— 178/178
+**描述/版权**         ``0xA8``, UTF-16     槽位 256B；EX4 77/78、EX5 100/101 可解出
+**链接**              ``0x1A8``, UTF-16    槽位 256B；EX4 72/78、EX5 95/101，且**全部以 http 开头**
+**程序版本号**        ``0x2A8``, UTF-16    槽位 48B；**EX4 78/78、EX5 101/101 全部解出**（如 ``"1.00"``）
+**头部总长**          ``0x2D8``            ``0x2B8~0x2D8`` 在 **179/179** 个文件里全零 ⇒ 体从此处开始
 ====================  ==================  ==============================
+
+字段槽位是等距的：``0xA8 + 0x100 = 0x1A8``，``0x1A8 + 0x100 = 0x2A8``——
+两个 256 字节文本槽后紧跟一个 48 字节版本槽，再零填充到 ``0x2D8`` 收尾。
 
 另有两个**已知但语义未定**的字段（如实记录，不做解释）：
 * u16@8   —— 4096 / 6144 / 4160 等，看起来是尺寸或对齐，语义未确定
@@ -66,6 +73,17 @@ __all__ = [
 MAGIC_EX4 = b"EX-"
 MAGIC_EX5 = b"EX5"
 
+# ---- 以下偏移同样来自 179 个真实样本（77+1 ex4 / 101 ex5）----
+# 三个固定 UTF-16LE 字段，槽位宽 256/256/48 字节
+OFF_DESCRIPTION = 0xA8      # 描述 / 版权，如 "trader.lifestyle"   77/78 & 100/101
+OFF_LINK = 0x1A8            # 链接，如 "https://www.forexfactory.com/..."  72/78 & 95/101（全部 http 开头）
+OFF_VERSION = 0x2A8         # 程序版本号，如 "1.00"                 78/78 & 101/101
+SLOT_DESCRIPTION = 256
+SLOT_LINK = 256
+SLOT_VERSION = 48
+HEADER_SIZE = 0x2D8         # 0x2B8~0x2D8 在 179/179 个文件里全零 ⇒ 头部到此为止
+_BODY_TAIL_ZERO = (0x2B8, 0x2D8)
+
 SAMPLE_COUNT = {"ex4": 77, "ex5": 101}
 
 EVIDENCE = (
@@ -77,6 +95,25 @@ EVIDENCE = (
 # 观测到的常量（用于校验，不作为硬性拒绝条件）
 _HDR_VERSION_COMMON = 113
 _CODEPAGE_COMMON = 1252
+
+# UTF-16 解码允许的码点：ASCII 可打印、Latin-1 高位、Cyrillic
+_TXT_CP = set(range(0x20, 0x7F)) | {0xA0} | set(range(0x400, 0x500))
+
+
+def _utf16_field(data, off, slot):
+    """读一个 UTF-16LE 槽位字段；非法或空返回 None"""
+    out = []
+    i = off
+    end = min(len(data), off + slot)
+    while i + 1 < end:
+        ch = data[i] | (data[i + 1] << 8)
+        if ch == 0:
+            break
+        if ch not in _TXT_CP:
+            return None
+        out.append(chr(ch))
+        i += 2
+    return "".join(out) if out else None
 
 
 class MqlHeaderError(ValueError):
@@ -127,6 +164,11 @@ def analyze(data):
         "build": None,
         "codepage": None,
         "size": len(data),
+        "description": None,
+        "link": None,
+        "program_version": None,
+        "body_offset": None,
+        "body_size": None,
         "unknown_fields": {"u16@8": None, "u16@10": None, "u16@12": None},
         "verified": True,
         "evidence": EVIDENCE,
@@ -146,6 +188,21 @@ def analyze(data):
     out["header_version"] = struct.unpack_from("<H", data, 4)[0]
     out["build"] = struct.unpack_from("<H", data, 6)[0]
     out["codepage"] = struct.unpack_from("<I", data, 16)[0]
+
+    # 三个固定 UTF-16LE 槽位字段（偏移已在 179 个真实样本上统计确认）
+    out["description"] = _utf16_field(data, OFF_DESCRIPTION, SLOT_DESCRIPTION)
+    out["link"] = _utf16_field(data, OFF_LINK, SLOT_LINK)
+    out["program_version"] = _utf16_field(data, OFF_VERSION, SLOT_VERSION)
+    if len(data) >= HEADER_SIZE:
+        out["body_offset"] = HEADER_SIZE
+        out["body_size"] = len(data) - HEADER_SIZE
+        if data[_BODY_TAIL_ZERO[0]:_BODY_TAIL_ZERO[1]] != b"\x00" * (
+                _BODY_TAIL_ZERO[1] - _BODY_TAIL_ZERO[0]):
+            out["notes"].append(
+                "0x2B8~0x2D8 不是全零（179 个真实样本里都是全零），"
+                "头部长度假设可能不适用此文件")
+    else:
+        out["notes"].append("文件短于 0x2D8，无法确定体起始位置")
 
     # 只是记录，不解释语义
     out["unknown_fields"] = {
@@ -175,8 +232,9 @@ def analyze(data):
 # ------------------------------------------------------------
 # 自检
 # ------------------------------------------------------------
-def _mk(kind="ex4", fmt=4, hdr=113, build=2425, codepage=1252, size=256,
-        u8=4096, u10=32768, u12=28672):
+def _mk(kind="ex4", fmt=4, hdr=113, build=2425, codepage=1252, size=0x300,
+        u8=4096, u10=32768, u12=28672, desc="trader.lifestyle",
+        link="https://example.com/ea", ver="1.00"):
     buf = bytearray(size)
     buf[0:3] = MAGIC_EX4 if kind == "ex4" else MAGIC_EX5
     buf[3] = fmt
@@ -186,8 +244,19 @@ def _mk(kind="ex4", fmt=4, hdr=113, build=2425, codepage=1252, size=256,
     struct.pack_into("<H", buf, 10, u10)
     struct.pack_into("<H", buf, 12, u12)
     struct.pack_into("<I", buf, 16, codepage)
-    for i in range(20, size):
-        buf[i] = (i * 37) & 0xFF
+
+    def put(off, s, slot):
+        b = s.encode("utf-16-le")[:slot - 2]
+        buf[off:off + len(b)] = b
+    if desc is not None:
+        put(OFF_DESCRIPTION, desc, SLOT_DESCRIPTION)
+    if link is not None:
+        put(OFF_LINK, link, SLOT_LINK)
+    if ver is not None:
+        put(OFF_VERSION, ver, SLOT_VERSION)
+    # 体：0x2D8 之后填伪随机
+    for i in range(HEADER_SIZE, size):
+        buf[i] = (i * 37 + 11) & 0xFF
     return bytes(buf)
 
 
@@ -251,6 +320,30 @@ def _selftest():
     # 7) bytes/bytearray/memoryview 都吃
     for obj in (_mk("ex4"), bytearray(_mk("ex4")), memoryview(_mk("ex4"))):
         ck(analyze(obj)["kind"] == "ex4", "bytes-like 支持 %s" % type(obj).__name__)
+
+    # 8) 三个固定 UTF-16 字段 + 头部长度（179 个真实样本统计出的偏移）
+    f = analyze(_mk("ex4", desc="trader.lifestyle",
+                    link="https://www.forexfactory.com/thread/1", ver="1.09"))
+    ck(f["description"] == "trader.lifestyle", "描述 @0xA8", f["description"])
+    ck(f["link"].startswith("https://"), "链接 @0x1A8", f["link"])
+    ck(f["program_version"] == "1.09", "版本号 @0x2A8", f["program_version"])
+    ck(f["body_offset"] == 0x2D8, "body_offset=0x2D8", f["body_offset"])
+    ck(f["body_size"] == len(_mk("ex4")) - 0x2D8, "body_size 正确", f["body_size"])
+    ck(OFF_DESCRIPTION + SLOT_DESCRIPTION == OFF_LINK, "槽位等距 0xA8→0x1A8")
+    ck(OFF_LINK + SLOT_LINK == OFF_VERSION, "槽位等距 0x1A8→0x2A8")
+
+    # 字段缺失/损坏时要返回 None 而不是乱码
+    g = analyze(_mk("ex5", desc=None, link=None, ver=None))
+    ck(g["description"] is None and g["link"] is None and g["program_version"] is None,
+       "空槽位返回 None")
+    h = analyze(_mk("ex5", link="中文链接不是ASCII"))     # 非 TXT 码点 → None
+    ck(h["link"] is None, "非法码点返回 None")
+
+    # 头部长度反证：若 0x2B8~0x2D8 被写脏，要给出告警
+    dirty = bytearray(_mk("ex4"))
+    dirty[0x2C0] = 0xFF
+    dz = analyze(bytes(dirty))
+    ck(any("0x2B8" in n for n in dz["notes"]), "0x2B8~0x2D8 非零时告警")
 
     print("-" * 64)
     print("自检 %d 项通过" % ok)

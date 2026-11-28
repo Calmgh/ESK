@@ -170,9 +170,35 @@ def _sanitize_iocs(iocs, strings=None):
             dropped += 1
     res["urls"] = list(dict.fromkeys(urls))
 
-    for k in ("ips", "emails", "symbols", "messengers", "accounts", "paths"):
+    for k in ("ips", "emails", "symbols", "messengers", "accounts"):
         res[k] = list(dict.fromkeys(src.get(k) or []))
+
+    # 路径也要过滤：压缩噪声会拼出 \"\\YC\"、\"\\\\_h\" 这类假路径
+    good_paths = []
+    for p in src.get("paths") or []:
+        if _ok_path(p):
+            good_paths.append(p)
+        else:
+            dropped += 1
+    res["paths"] = list(dict.fromkeys(good_paths))
     return res, dropped
+
+
+_PATH_RES = (
+    re.compile(r"^[A-Za-z]:\\[^\\]{1,120}(\\[^\\]{1,120})*$"),   # C:\a\b
+    re.compile(r"^\\\\[A-Za-z0-9._$-]{1,64}\\[^\\]{1,120}"),      # \\server\share
+    re.compile(r"^/(Users|home|etc|opt|var|usr)/[^\x00]{1,120}$"),
+    re.compile(r"^(MQL4|MQL5)\\[^\\]{1,120}"),                    # MQL4\Experts\x.ex4
+)
+
+
+def _ok_path(p):
+    """路径合理性：必须像真实的 Windows/Unix 路径，且含文件名或至少两级"""
+    if not p or len(p) < 6 or len(p) > 260:
+        return False
+    if any(ord(c) < 0x20 for c in p):
+        return False
+    return any(r.match(p) for r in _PATH_RES)
 
 
 def probe(data):
@@ -236,13 +262,17 @@ def examine(data, **kw):
         container = dict(container)
         container["kind"] = hdr["kind"]
         container["kind_confidence"] = "verified_header"
-        container["version"] = hdr.get("format_version")
+        container["version"] = hdr.get("program_version")     # 程序版本号，如 "1.00"
+        container["format_version"] = hdr.get("format_version")
         container["build"] = hdr.get("build")
+        container["description"] = hdr.get("description")
+        container["link"] = hdr.get("link")
+        container["body_offset"] = hdr.get("body_offset")
         container["header_verified"] = True
         container["verified_header"] = hdr
         notes = list(container.get("notes") or [])
-        notes.append("头部魔数/版本/build/代码页经 178 个真实样本核实"
-                     "（mql_header）；段表字段仍属未验证的假设模型")
+        notes.append("头部魔数/版本/build/代码页/描述/链接/程序版本号经 179 个真实样本"
+                     "核实（mql_header）；段表字段仍属未验证的假设模型")
         container["notes"] = notes
     else:
         container.setdefault("header_verified", False)
@@ -255,9 +285,13 @@ def examine(data, **kw):
     imports = _safe(errors, limits, "imports",
                     lambda: mql_imports.analyze(data), {})
 
-    # 3) 字节码：优先只切「代码段」，拿不到段表就切整个文件
+    # 3) 字节码：优先用核实过的 body_offset（0x2D8），再看假设模型的代码段
     code = container.get("code_segment") or {}
-    if code.get("offset") is not None and code.get("size"):
+    if container.get("body_offset"):
+        off = int(container["body_offset"])
+        bytecode = _safe(errors, limits, "bytecode",
+                         lambda: mql_bytecode.analyze(data, off=off, limit=500), {})
+    elif code.get("offset") is not None and code.get("size"):
         off = int(code["offset"])
         end = min(len(data), off + int(code["size"]))
         bytecode = _safe(errors, limits, "bytecode",
@@ -311,6 +345,9 @@ def examine(data, **kw):
         fr["crypt"] = c2
         limits.append("【修正】EX4/EX5 高熵与「加密迹象」属基线，已不计入可疑度；"
                       "否则每个合法 EA 都会被判 high")
+        if not (container.get("segments") or []):
+            limits.append("【说明】「段数量 0」表示段表未解析——段表结构在真实样本上"
+                          "仍未验证，不代表文件没有段；体从 0x2D8 开始但尚未拆分")
 
     if strings:
         sin, dropped = _sanitize_iocs(strings.get("iocs"), strings.get("strings"))
@@ -345,6 +382,23 @@ def examine(data, **kw):
         if l not in merged:
             merged.append(l)
     rep["limits"] = merged
+
+    # 把已核实的头部字段放进 facts / iocs（报告层不认这些键，由这里补）
+    if hdr.get("kind"):
+        facts = rep.setdefault("facts", [])
+        ins = []
+        if hdr.get("program_version"):
+            ins.append("程序版本号: %s" % hdr["program_version"])
+        if hdr.get("description"):
+            ins.append("描述/版权: %s" % hdr["description"])
+        if hdr.get("link"):
+            ins.append("官方链接: %s" % hdr["link"])
+            iocs = rep.setdefault("iocs", {})
+            urls = iocs.setdefault("urls", [])
+            if hdr["link"] not in urls:
+                urls.insert(0, hdr["link"])
+        for i, t in enumerate(ins):
+            facts.insert(i, t)
     if errors:
         rep.setdefault("facts", []).append(
             "降级运行：%d 个专科模块失败（%s）"

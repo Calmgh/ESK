@@ -4,7 +4,7 @@
 # ============================================================
 """mkit 包：自研电子数据取证解析工具集。"""
 
-__version__ = "1.7.18"
+__version__ = "1.7.19"
 __author__ = "Calmgh06"
 __watermark__ = "ESK by Calmgh06"
 
@@ -153,7 +153,7 @@ MODULE_DOC = {
     "mql_opcodes": "opcode 名字表（**真名 0 条**，仅 op_0xNN 占位，无权威性）",
     "mql_crypt": "EX4/EX5 加密判定 + XOR/RC4 有限解密（真实加密方案未做）",
     "mql_report": "EX4/EX5 鉴定意见汇总（verdict/facts/iocs/risk/**limits**）",
-    "mql_header": "EX4/EX5 头部字段（魔数/build/代码页）——已在 178 个真实样本上核实",
+    "mql_header": "EX4/EX5 头部（魔数/build/代码页/描述/链接/版本号/体起始 0x2D8）——已在 179 个真实样本上核实",
 }
 
 
