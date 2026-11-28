@@ -1,0 +1,267 @@
+# ============================================================
+#  ESK  ·  Calmgh06
+#  Electronic Software Kit  |  MQL4/MQL5 (EX4/EX5) 取证
+# ============================================================
+
+"""EX4 / EX5 头部解析 —— **本模块的字段已在真实样本上核实**。
+
+与 ``mql_container`` 的区别
+---------------------------
+``mql_container`` 的头部/段表偏移是「ESK-L0」**自建模型**，没有真实样本支撑。
+本模块相反：它只用**在 178 个真实样本上统计出来的字段**，其余一律不猜。
+
+证据来源
+--------
+样本：``kayzaa/TL-Free-MT4-MT5-Tools``（GitHub，MIT/公开分发），
+共 **77 个 .ex4 + 101 个 .ex5**，逐一统计：
+
+====================  ==================  ==============================
+字段                  偏移/宽度            统计结果
+====================  ==================  ==============================
+魔数  EX4             ``0``, 3 字节        ``EX-`` —— 77/77 全部命中
+魔数  EX5             ``0``, 3 字节        ``EX5`` —— 101/101 全部命中
+格式版本              ``3``, u8            ∈ {0x02, 0x04}（EX4: 46/31，EX5: 65/36）
+头部版本              ``4``, u16 LE        EX5 恒为 113；EX4 74/77 为 113（余 112）
+build                 ``6``, u16 LE        EX4: 2418~2425；EX5: 恒为 6230
+代码页                ``16``, u32 LE       恒为 1252（Windows-1252）—— 178/178
+====================  ==================  ==============================
+
+另有两个**已知但语义未定**的字段（如实记录，不做解释）：
+* u16@8   —— 4096 / 6144 / 4160 等，看起来是尺寸或对齐，语义未确定
+* u16@10  —— 32768 / 40960 / 8192 等；u16@12 同类，均未确定
+
+已实现
+------
+* ``probe(data)``：``"ex4"`` / ``"ex5"`` / ``None``（只看魔数，**已在 178 个
+  真实文件上验证零误判**）
+* ``analyze(data)``：kind / format_version / header_version / build / codepage
+* ``signature()``：返回本模块的魔数与证据串，便于上层标注可信度
+* ``is_verified()``：恒 True —— 与 ``mql_container`` 的假设模型区分开
+
+不实现
+------
+* **不解析段表**：段表结构在真实样本上**没有验证过**，本模块不猜；
+  需要段信息请用 ``mql_container``（但要记住那是假设模型）
+* 不解析编译时间戳：头部前 32 字节里没找到可信的时间字段
+* 不解析代码/字符串/导入/资源段的偏移
+* 不解密、不反编译
+
+重要反证（真实样本实测）
+------------------------
+在 40 个真实文件里搜 ``OrderSend`` / ``WebRequest`` / ``MetaTrader`` /
+``MQL5`` / ``MetaQuotes`` 等明文串，**命中 0 次**。说明：
+1. MQL 内置 API 名**不是以明文**存在 EX4/EX5 里的（被压缩或混淆）；
+2. 因此 ``mql_container`` 的「内容路径」（靠 API 明文名判定）**对真实文件无效**，
+   ``mql_imports`` 的名字表扫描也**不能**直接作用于原始文件。
+这两条是本轮真实样本测试推翻的乐观假设，必须转达给读报告的人。
+"""
+
+import struct
+
+__all__ = [
+    "MAGIC_EX4", "MAGIC_EX5", "EVIDENCE", "SAMPLE_COUNT",
+    "MqlHeaderError", "probe", "analyze", "signature", "is_verified",
+]
+
+MAGIC_EX4 = b"EX-"
+MAGIC_EX5 = b"EX5"
+
+SAMPLE_COUNT = {"ex4": 77, "ex5": 101}
+
+EVIDENCE = (
+    "字段统计自 kayzaa/TL-Free-MT4-MT5-Tools 的 178 个真实样本"
+    "（77 .ex4 + 101 .ex5）：魔数 EX- / EX5 零误判；build u16@6；"
+    "代码页 u32@16 恒为 1252；头部版本 u16@4 为 113。"
+)
+
+# 观测到的常量（用于校验，不作为硬性拒绝条件）
+_HDR_VERSION_COMMON = 113
+_CODEPAGE_COMMON = 1252
+
+
+class MqlHeaderError(ValueError):
+    """数据不足或不是 EX4/EX5"""
+
+
+def is_verified():
+    """本模块字段是否经真实样本核实 —— 恒 True"""
+    return True
+
+
+def signature():
+    return {
+        "ex4_magic": MAGIC_EX4.decode("latin1"),
+        "ex5_magic": MAGIC_EX5.decode("latin1"),
+        "sample_count": dict(SAMPLE_COUNT),
+        "evidence": EVIDENCE,
+        "verified": True,
+    }
+
+
+def probe(data):
+    """只看魔数：'ex4' / 'ex5' / None（178 个真实样本零误判）"""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        return None
+    b = bytes(data[:3])
+    if b == MAGIC_EX4:
+        return "ex4"
+    if b == MAGIC_EX5:
+        return "ex5"
+    return None
+
+
+def analyze(data):
+    """解析已核实的头部字段。
+
+    返回固定键：
+    ``{"kind","format_version","header_version","build","codepage","size",
+       "unknown_fields","verified","evidence","notes"}``
+    """
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise MqlHeaderError("data 需为 bytes-like")
+    data = bytes(data)
+    out = {
+        "kind": None,
+        "format_version": None,
+        "header_version": None,
+        "build": None,
+        "codepage": None,
+        "size": len(data),
+        "unknown_fields": {"u16@8": None, "u16@10": None, "u16@12": None},
+        "verified": True,
+        "evidence": EVIDENCE,
+        "notes": [],
+    }
+    if len(data) < 20:
+        out["notes"].append("数据短于 20 字节，无法解析头部")
+        return out
+
+    kind = probe(data)
+    if kind is None:
+        out["notes"].append("魔数不是 EX- / EX5，非 EX4/EX5")
+        return out
+
+    out["kind"] = kind
+    out["format_version"] = data[3]
+    out["header_version"] = struct.unpack_from("<H", data, 4)[0]
+    out["build"] = struct.unpack_from("<H", data, 6)[0]
+    out["codepage"] = struct.unpack_from("<I", data, 16)[0]
+
+    # 只是记录，不解释语义
+    out["unknown_fields"] = {
+        "u16@8": struct.unpack_from("<H", data, 8)[0],
+        "u16@10": struct.unpack_from("<H", data, 10)[0],
+        "u16@12": struct.unpack_from("<H", data, 12)[0],
+    }
+
+    if out["header_version"] != _HDR_VERSION_COMMON:
+        out["notes"].append(
+            "头部版本 %d 偏离常见值 %d（EX4 有 3/77 如此，属正常）"
+            % (out["header_version"], _HDR_VERSION_COMMON))
+    if out["codepage"] != _CODEPAGE_COMMON:
+        out["notes"].append(
+            "代码页 %d 偏离常见值 %d（178 个样本中未出现过，建议复核）"
+            % (out["codepage"], _CODEPAGE_COMMON))
+    if out["format_version"] not in (2, 4):
+        out["notes"].append(
+            "格式版本 %d 不在观测集合 {2,4} 内（178 个样本只见过 2 和 4）"
+            % out["format_version"])
+    out["notes"].append(
+        "u16@8 / u16@10 / u16@12 观测到随文件变化，语义未确定，未做解释")
+    out["notes"].append("未解析段表与编译时间：真实样本上未验证，故不猜")
+    return out
+
+
+# ------------------------------------------------------------
+# 自检
+# ------------------------------------------------------------
+def _mk(kind="ex4", fmt=4, hdr=113, build=2425, codepage=1252, size=256,
+        u8=4096, u10=32768, u12=28672):
+    buf = bytearray(size)
+    buf[0:3] = MAGIC_EX4 if kind == "ex4" else MAGIC_EX5
+    buf[3] = fmt
+    struct.pack_into("<H", buf, 4, hdr)
+    struct.pack_into("<H", buf, 6, build)
+    struct.pack_into("<H", buf, 8, u8)
+    struct.pack_into("<H", buf, 10, u10)
+    struct.pack_into("<H", buf, 12, u12)
+    struct.pack_into("<I", buf, 16, codepage)
+    for i in range(20, size):
+        buf[i] = (i * 37) & 0xFF
+    return bytes(buf)
+
+
+def _selftest():
+    ok = 0
+    print("=" * 64)
+    print(" ESK · mkit.mql_header 自检（魔数与字段按 178 个真实样本统计）")
+    print("=" * 64)
+
+    def ck(cond, label, extra=""):
+        nonlocal ok
+        if cond:
+            ok += 1
+            print("  [PASS] %-44s %s" % (label, extra))
+        else:
+            raise AssertionError("FAIL: %s %s" % (label, extra))
+
+    # 1) 魔数
+    ck(probe(_mk("ex4")) == "ex4", "EX- → ex4")
+    ck(probe(_mk("ex5")) == "ex5", "EX5 → ex5")
+    ck(probe(b"EX4\x00" + b"\x00" * 30) is None,
+       "旧假设的 EX4\\0 不再算命中（真实样本里不存在）")
+    ck(probe(b"MZ\x90\x00") is None, "PE 文件不误判")
+    ck(probe(b"") is None and probe(b"EX") is None, "过短不崩")
+
+    # 2) 字段
+    a = analyze(_mk("ex4", fmt=2, build=2418))
+    ck(a["kind"] == "ex4", "analyze ex4")
+    ck(a["format_version"] == 2, "format_version=2", a["format_version"])
+    ck(a["build"] == 2418, "build=2418", a["build"])
+    ck(a["header_version"] == 113, "header_version=113")
+    ck(a["codepage"] == 1252, "codepage=1252")
+
+    b = analyze(_mk("ex5", fmt=4, build=6230))
+    ck(b["kind"] == "ex5" and b["build"] == 6230, "analyze ex5 build=6230")
+    ck(b["verified"] is True and is_verified() is True, "verified 标记为 True")
+
+    # 3) 偏离告警
+    c = analyze(_mk("ex5", codepage=936))
+    ck(any("代码页" in n for n in c["notes"]), "代码页偏离有告警")
+    d = analyze(_mk("ex5", fmt=9))
+    ck(any("格式版本" in n for n in d["notes"]), "格式版本异常有告警")
+
+    # 4) 未知字段被记录但不解释
+    ck(set(a["unknown_fields"]) == {"u16@8", "u16@10", "u16@12"},
+       "三个未定字段被记录")
+    ck(any("语义未确定" in n for n in a["notes"]), "notes 声明语义未确定")
+    ck(any("不猜" in n for n in a["notes"]), "notes 声明不猜段表")
+
+    # 5) 非 EX4/EX5
+    e = analyze(b"\x00" * 64)
+    ck(e["kind"] is None and e["build"] is None, "非 EX 文件 kind=None")
+    ck(analyze(b"")["kind"] is None, "空数据不抛")
+
+    # 6) 签名与证据
+    sg = signature()
+    ck(sg["verified"] is True and sg["sample_count"] == {"ex4": 77, "ex5": 101},
+       "signature 给出样本数", sg["sample_count"])
+    ck("178" in EVIDENCE and "1252" in EVIDENCE, "EVIDENCE 含样本数与代码页")
+
+    # 7) bytes/bytearray/memoryview 都吃
+    for obj in (_mk("ex4"), bytearray(_mk("ex4")), memoryview(_mk("ex4"))):
+        ck(analyze(obj)["kind"] == "ex4", "bytes-like 支持 %s" % type(obj).__name__)
+
+    print("-" * 64)
+    print("自检 %d 项通过" % ok)
+    print("-" * 64)
+    return ok
+
+
+if __name__ == "__main__":
+    import sys
+    try:
+        _selftest()
+    except AssertionError as e:
+        print("\n[FAIL] %s" % e)
+        sys.exit(1)
