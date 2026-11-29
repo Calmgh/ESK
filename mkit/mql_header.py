@@ -66,7 +66,7 @@ build                 ``6``, u16 LE        EX4: 2418~2425；EX5: 恒为 6230
 import struct
 
 __all__ = [
-    "MAGIC_EX4", "MAGIC_EX5", "EVIDENCE", "SAMPLE_COUNT",
+    "MAGIC_EX4", "PROGRAM_TYPES", "MAGIC_EX5", "EVIDENCE", "SAMPLE_COUNT",
     "MqlHeaderError", "probe", "analyze", "signature", "is_verified",
 ]
 
@@ -86,6 +86,12 @@ HEADER_SIZE = 0x2D8         # 属性区结束；0x2B8~0x2D8 在 179/179 个文�
 # 0x2D8~0x2E8 恰好 16 字节全零（176 个文件恰好 16，3 个 17）⇒ **载荷起点 = 0x2E8**
 # 注意：有 3 个文件在 0x2E8 处字节为 0x00，所以「首个非零字节」不能当起点，必须写死。
 BODY_START = 0x2E8
+
+# 第 4 字节 = **程序类型**（不是格式版本）。本条已用「把 GT 的 ex5 当 Experts 加载，
+# 日志仍打 script」做跨类反证，并在 403 个真实样本上按魔数统计：
+#   \x01 脚本(300) / \x02 专家(67) / \x04 指标(36)。
+# 早前把它标成 format_version 属误标，语义已更正（键名保留以兼容既有调用方）。
+PROGRAM_TYPES = {0x01: "script", 0x02: "expert", 0x04: "indicator"}
 _BODY_TAIL_ZERO = (0x2B8, 0x2D8)
 
 SAMPLE_COUNT = {"ex4": 77, "ex5": 101}
@@ -97,7 +103,7 @@ EVIDENCE = (
     "MT4 metaeditor 5.0.0.2425 → 2425）；"
     "u32@16 = **编译机器的系统 ANSI 代码页**（本机 198 次编译恒 936，"
     "商业样本 101/101 = 1252），**与源文件是否含中文无关**；"
-    "头部版本 u16@4 = 113。"
+    "头部版本 u16@4 = 113；第 4 字节 = 程序类型（01 脚本 / 02 专家 / 04 指标，403 个真实样本统计 + 跨类加载反证）。"
 )
 
 # 更正记录（勿再按旧结论使用）：早前把 u32@16 判为「源文件代码页」，并用
@@ -174,6 +180,7 @@ def analyze(data):
     out = {
         "kind": None,
         "format_version": None,
+        "program_type": None,
         "header_version": None,
         "build": None,
         "codepage": None,
@@ -198,7 +205,8 @@ def analyze(data):
         return out
 
     out["kind"] = kind
-    out["format_version"] = data[3]
+    out["format_version"] = data[3]   # 键名保留；语义 = 程序类型，见 PROGRAM_TYPES
+    out["program_type"] = PROGRAM_TYPES.get(data[3], "unknown")
     out["header_version"] = struct.unpack_from("<H", data, 4)[0]
     out["build"] = struct.unpack_from("<H", data, 6)[0]
     out["codepage"] = struct.unpack_from("<I", data, 16)[0]
@@ -235,7 +243,7 @@ def analyze(data):
             % (out["codepage"], _CODEPAGE_COMMON))
     if out["format_version"] not in (2, 4):
         out["notes"].append(
-            "格式版本 %d 不在观测集合 {2,4} 内（178 个样本只见过 2 和 4）"
+            "程序类型字节 %d 不在观测集合 {1,2,4} 内（1=脚本 2=专家 4=指标）"
             % out["format_version"])
     out["notes"].append(
         "u16@8 / u16@10 / u16@12 观测到随文件变化，语义未确定，未做解释")
@@ -312,7 +320,7 @@ def _selftest():
     c = analyze(_mk("ex5", codepage=936))
     ck(any("代码页" in n for n in c["notes"]), "代码页偏离有告警")
     d = analyze(_mk("ex5", fmt=9))
-    ck(any("格式版本" in n for n in d["notes"]), "格式版本异常有告警")
+    ck(any("程序类型" in n for n in d["notes"]), "程序类型异常有告警")
 
     # 4) 未知字段被记录但不解释
     ck(set(a["unknown_fields"]) == {"u16@8", "u16@10", "u16@12"},
