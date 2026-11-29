@@ -15,9 +15,26 @@
   「[u32 hash?][u32 0]」那一档 —— 两者共用同一套头部骨架，故一并接受。
 · find_form_b(data, min_entries=2)：扫描「varint 序列化表」形态 B：
       [varint id][0x00][3B 零][u32 type=2][u32 字符数][UTF-16LE 文本…]
-· analyze(data)：A + B 汇总，返回
-  {form_a_tables, form_b_tables, total_entries, texts, notes}。
+· find_form_b_objects(data, min_entries=2, min_len=1)：扫描「0x518 定长对象」
+  形态 B'（每串独占一个 1304 字节槽，多串按声明序连续占槽）：
+      [+0x000 1KB 内联 UTF-16LE 缓冲（NUL 结尾）]
+      [+0x400 16B 未解释元数据]
+      [+0x410 程序名 "name (SYMBOL,PERIOD)"，如 "probe_a (EURUSD,H1)"]
+  槽距严格等于 0x518 才是链判据；+0x410 的程序名串用作交叉验证。
+· analyze(data)：A + B + B' 汇总，返回
+  {form_a_tables, form_b_tables, form_b_objects, form_b_object_entries,
+   total_entries, texts, notes}（前 5 个计数键之外的表体在 tables_* 里）。
 · is_plausible_text(s)：可打印 / 含 ASCII 或中文的过滤判据，供其它 mkit 模块复用。
+
+两种「形态 B」不是一回事（勿混）
+--------------------------------
+· B  = varint 序列化表：变长 id 头 + type/count 的**串行记录链**，相邻记录
+  之间允许空隙（trailer / hash 槽），链判据是「空隙 <= max_gap」。
+· B' = 0x518 定长对象：每条串是**固定 1304 字节的槽**，槽内 +0 是 1KB 内联
+  UTF-16 缓冲、+0x410 是程序名标题，链判据是「槽距严格 == 0x518」。
+  这是商业 EA 运行时私有堆里的实测布局（多串连续、槽距精确 0x518、
+  +0x410 为 "程序名 (品种,周期)"）。
+两者结构、判据、返回字段都不同，函数也分开：find_form_b / find_form_b_objects。
 
 判定依据（为什么这么定）
 ------------------------
@@ -33,6 +50,13 @@
    两者尾部结构相同，只在「varint / u32 槽」这 4 字节上有歧义。实现上先跑 A，
    再把 type 位置已被 A 认领的 B 候选剔除，避免一条记录被报两次。
 4. **类型字段**：字符串池条目只认 type == 0x02；其它 type 值不解析（不猜测语义）。
+5. **0x518 对象（B'）用 +0x410 标题交叉验证**：只靠「+0 处有一条 UTF-16 串」
+   会把随机字节 / 其它结构的文本全收进来（实测单个 8MB dump 里这类串上千条）。
+   加一条硬判据 —— 槽起点 +0x410 必须是形如 `name (SYMBOL,PERIOD)` 的程序名
+   （含空格 + 括号 + 括号内一个逗号），假阳性被压掉；再用「槽距严格 == 0x518」
+   把相邻槽串成表，避免单条偶然命中被误报为表。真实 dump 实测该布局存在
+   （`TLCopyMatrixPro (EURUSD,H1)` 出现在 +0x410 位置），但同一次 dump 里没有
+   连续两槽，故按 min_entries=2 命中 0 —— 不是漏判。
 
 不实现
 ------
@@ -44,6 +68,9 @@
 · 不还原池的引用关系（哪个脚本对象指向哪条字符串），也不重建 id → 文本映射表
   （形态 B 的 id 只作为字段原样带出，不建索引）。
 · 不判断条目所属的表类型（数组 / 对象字段 / 常量），type 只用于筛 0x02。
+· 不解释 0x518 槽内 +0x400..+0x410 的 16 字节元数据，也不解释槽尾
+  （+0x410 程序名之后到 +0x518 为止）的剩余字节 —— 一律当不透明字节跳过；
+  不推断槽的分配 / 释放状态（空槽即「+0 处没有可读串」，直接跳过不报）。
 
 依赖：仅 stdlib（struct、glob、os、random）。不联网。
 """
@@ -58,12 +85,15 @@ __all__ = [
     "TYPE_STRING",
     "RECORD_ALIGN",
     "A_HEADER_SIZE",
+    "FORM_B_OBJ_SIZE",
     "DEFAULT_MAX_CHARS",
     "DEFAULT_MAX_GAP",
     "parse_varint",
     "is_plausible_text",
+    "is_program_caption",
     "find_form_a",
     "find_form_b",
+    "find_form_b_objects",
     "analyze",
 ]
 
@@ -88,6 +118,27 @@ _A_TEXT_OFF = 16
 # 形态 B 中 varint 之后的零字节个数（1 字节 0x00 + 3 字节零）
 B_ZERO_RUN = 4
 
+# ---- 形态 B'（0x518 定长对象）布局 ----
+# 每串一个固定 1304 字节的槽，多串按声明序连续占槽
+FORM_B_OBJ_SIZE = 0x518
+
+# 槽内 +0x000：1KB 内联 UTF-16LE 缓冲（NUL 结尾，最多 512 字符）
+_OBJ_TEXT_CAP = 0x400
+_OBJ_TEXT_MAX_CHARS = _OBJ_TEXT_CAP // 2
+
+# 槽内 +0x400：16 字节未解释元数据
+_OBJ_META_OFF = 0x400
+_OBJ_META_SIZE = 0x10
+
+# 槽内 +0x410：程序名串，形如 "probe_a (EURUSD,H1)"
+_OBJ_CAPTION_OFF = 0x410
+# 程序名允许的最大字节数（含 NUL 终止）与最大字符数
+_OBJ_CAPTION_MAX = 0x60
+_OBJ_CAPTION_MAX_CHARS = _OBJ_CAPTION_MAX // 2
+
+# 程序名标题里空格前的 name 最多字符数（防御脏数据）
+_OBJ_NAME_MAX_CHARS = 64
+
 # 单条记录允许的最大字符数（防御脏 count 值）
 DEFAULT_MAX_CHARS = 1024
 
@@ -107,6 +158,12 @@ POOL_DUMP_DIR = r"E:\ALL\AAAI\Works\RE\_ex4samples\_work\mem\out\pool"
 
 # 真实 dump 证据串
 DUMP_EVIDENCE_TEXT = "GTSTR_ALPHA_7f3c"
+
+# 形态 B'（0x518 对象）自检用的真实 dump 目录；不存在时该项打印「跳过」不失败
+FORM_B_OBJ_DUMP_DIRS = (
+    r"E:\ALL\AAAI\Works\RE\_ex4samples\_work\load\out",
+    r"E:\ALL\AAAI\Works\RE\_ex4samples\_work\mt5test\out\D_tl_full\dumps",
+)
 
 
 class MqlPoolError(ValueError):
@@ -444,6 +501,202 @@ def find_form_b(data, min_entries=2, max_chars=DEFAULT_MAX_CHARS,
 
 
 # ============================================================
+# 形态 B'：0x518 定长对象（每串一个 1304 字节槽）
+# ============================================================
+
+def _utf16_nul_end(data, off, max_bytes):
+    """从 off 起按 2 字节步进找 UTF-16LE 的 NUL 终止，返回终止偏移。
+
+    只走到 off + max_bytes 为止；起点越界或窗口内没有 NUL 都返回 None。
+    """
+    n = len(data)
+    if off < 0 or off >= n:
+        return None
+    lim = off + max_bytes
+    if lim > n:
+        lim = n
+    p = off
+    while p + 1 < lim:
+        if data[p] == 0 and data[p + 1] == 0:
+            return p
+        p += 2
+    return None
+
+
+def _decode_nul16(data, off, max_bytes):
+    """解 off 起、以 UTF-16LE NUL 结尾的串（不含 NUL）。
+
+    空串、窗口内无 NUL、解码失败一律返回 None（不抛异常）。
+    """
+    end = _utf16_nul_end(data, off, max_bytes)
+    if end is None or end <= off:
+        return None
+    try:
+        return data[off:end].decode("utf-16-le")
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def is_program_caption(s):
+    """判断字符串是否像 MQL 的「程序名 (品种,周期)」标题。
+
+    这是 0x518 对象识别的关键判据，形如：
+        probe_a (EURUSD,H1)
+        TLCopyMatrixPro (EURUSD,H1)
+        策略副本 (XAUUSD,M5)
+
+    判据（全部满足才算）：
+      · 长度 6.._OBJ_CAPTION_MAX_CHARS，且不含控制字符 / 孤立代理 / 非字符；
+      · 含「空格 + 左括号」，name 部分非空且以字母数字收尾；
+      · 以右括号 `)` 结尾，括号内恰好一个逗号，逗号两侧都非空；
+      · 品种部分允许 [字母数字 . _ # -]，周期部分允许 [字母数字 . _ /]；
+        （MQL 的周期写作 H1 / M15 / D1 / MN1 等，都是字母数字）
+      · name 部分至少含 1 个字母或数字（排除 " (A,B)" 这种纯符号垃圾）。
+
+    刻意不做语义校验（不查品种 / 周期是否真实存在），只做「形状」过滤。
+    """
+    if not isinstance(s, str):
+        return False
+    if len(s) < 6 or len(s) > _OBJ_CAPTION_MAX_CHARS:
+        return False
+    for ch in s:
+        o = ord(ch)
+        if o < 0x20 or o == 0x7F:          # 控制字符
+            return False
+        if 0xD800 <= o <= 0xDFFF:          # 孤立代理
+            return False
+        if o >= 0xFFFE:                    # 非字符
+            return False
+    i = s.find(" (")
+    if i < 1 or i > _OBJ_NAME_MAX_CHARS:
+        return False
+    if not s.endswith(")"):
+        return False
+    inner = s[i + 2:-1]
+    if inner.count(",") != 1:
+        return False
+    symbol, _, period = inner.partition(",")
+    if not (1 <= len(symbol) <= 24) or not (1 <= len(period) <= 10):
+        return False
+    for ch in symbol:
+        if not (ch.isalnum() or ch in "._#-"):
+            return False
+    for ch in period:
+        if not (ch.isalnum() or ch in "._/"):
+            return False
+    return any(ch.isalnum() for ch in s[:i])
+
+
+def _scan_b_object_slots(data, min_len):
+    """扫描 0x518 对象的候选槽（以 +0x410 标题为锚点反推槽起点）。
+
+    做法：先在字节流里找 `'(' 0x00`（UTF-16LE 的左括号），回溯到标题串起点，
+    解出整条标题，用 is_program_caption 交叉验证；通过后令
+    slot = caption_start - 0x410，再要求该槽 +0 处存在一条 NUL 结尾、
+    可打印、长度 >= min_len 的 UTF-16LE 串。
+
+    返回 {slot_start: (text, caption)}（同槽只保留首次命中）。
+    """
+    slots = {}
+    n = len(data)
+    need = _OBJ_CAPTION_OFF + _OBJ_CAPTION_MAX
+    if n < need:
+        return slots
+
+    needle = b"(\x00"
+    p = data.find(needle)
+    while p >= 0:
+        # 回溯标题串起点：标题字符是 ASCII 可打印 + 高字节 0x00
+        q = p
+        floor = p - _OBJ_CAPTION_MAX
+        if floor < 0:
+            floor = 0
+        while q - 2 >= floor and 0x20 <= data[q - 2] < 0x7F and data[q - 1] == 0:
+            q -= 2
+        cap_end = _utf16_nul_end(data, p, _OBJ_CAPTION_MAX)
+        if cap_end is not None and q >= 1 and cap_end > p:
+            caption = data[q:cap_end].decode("utf-16-le", "ignore")
+            if is_program_caption(caption):
+                slot = q - _OBJ_CAPTION_OFF
+                if slot >= 0 and slot not in slots:
+                    text = _decode_nul16(data, slot, _OBJ_TEXT_CAP)
+                    if (text is not None and len(text) >= max(1, min_len)
+                            and is_plausible_text(text, min_len)):
+                        slots[slot] = (text, caption)
+        p = data.find(needle, p + 2)
+    return slots
+
+
+def find_form_b_objects(data, min_entries=2, min_len=1):
+    """在字节流里定位形态 B'（0x518 定长对象）的连续槽。
+
+    槽布局（每串一个，槽距严格 0x518 = 1304 字节）：
+        [+0x000..+0x400)  1KB 内联 UTF-16LE 缓冲，NUL 结尾
+        [+0x400..+0x410)  16B 未解释元数据
+        [+0x410..)        程序名 "name (SYMBOL,PERIOD)"，NUL 结尾
+    多串按声明序连续占槽，即 slot_i = start + i * 0x518。
+
+    判据（三条同时成立才成链）：
+      1. +0 处解出一条 NUL 结尾、可打印、长度 >= min_len 的 UTF-16LE 串；
+      2. +0x410 处解出的标题通过 is_program_caption（空格 + 括号 + 逗号），
+         这条是交叉验证，专门压假阳性；
+      3. 相邻槽起点之差**严格等于** 0x518（不取模、不容空隙）。
+    起点不要求对齐（0x518 不是 16 的倍数，槽起点天然会落在任意 modulo 上）——
+    链的判据只有「槽距 == 0x518」这一条。
+
+    :param data:        原始字节（内存 dump / 任意字节流）
+    :param min_entries: 一条链至少几槽（默认 2；1 表示单槽也报）
+    :param min_len:     槽内文本的最小字符数（默认 1）
+    :return: [{"start": int, "stride": 0x518, "end": int,
+               "entries": [{"offset", "text", "program_caption",
+                            "caption_offset", "char_count"}, ...]}, ...]
+
+    start 为首槽起点，end = 末槽起点 + 0x518（开区间）。
+    entries 按槽起点升序；offset 即槽起点，caption_offset = offset + 0x410。
+    """
+    data = _as_bytes(data)
+    if min_entries < 1:
+        min_entries = 1
+    if min_len < 1:
+        min_len = 1
+
+    slots = _scan_b_object_slots(data, min_len)
+    tables = []
+    chain = []
+    for slot in sorted(slots):
+        if chain and slot - chain[-1] == FORM_B_OBJ_SIZE:
+            chain.append(slot)
+        else:
+            if chain:
+                tables.append(chain)
+            chain = [slot]
+    if chain:
+        tables.append(chain)
+
+    out = []
+    for slots_chain in tables:
+        if len(slots_chain) < min_entries:
+            continue
+        entries = []
+        for slot in slots_chain:
+            text, caption = slots[slot]
+            entries.append({
+                "offset": slot,
+                "text": text,
+                "char_count": len(text),
+                "program_caption": caption,
+                "caption_offset": slot + _OBJ_CAPTION_OFF,
+            })
+        out.append({
+            "start": slots_chain[0],
+            "stride": FORM_B_OBJ_SIZE,
+            "end": slots_chain[-1] + FORM_B_OBJ_SIZE,
+            "entries": entries,
+        })
+    return out
+
+
+# ============================================================
 # analyze
 # ============================================================
 
@@ -459,31 +712,39 @@ def _uniq(seq):
 
 
 def analyze(data, **kw):
-    """形态 A + 形态 B 汇总。
+    """形态 A + 形态 B + 形态 B'（0x518 定长对象）汇总。
 
     关键字参数：
       min_entries  每条链的最小条目数（默认 2）
       max_chars    单条记录最大字符数（默认 DEFAULT_MAX_CHARS）
       max_gap      链内相邻记录最大空隙字节（默认 DEFAULT_MAX_GAP）
+      min_len      B' 槽内文本的最小字符数（默认 1）
       text_limit   texts 返回条数上限（默认 DEFAULT_TEXT_LIMIT）
 
-    返回：
+    返回（前 5 个计数键里的 form_a_tables / form_b_tables / total_entries /
+    texts / notes 保持原语义，新增键追加在后面，不改动原有键）：
       {
         "form_a_tables":  int,                 # 形态 A 表（链）数量
-        "form_b_tables":  int,                 # 形态 B 表（链）数量
-        "total_entries":  int,                 # A + B 条目总数
+        "form_b_tables":  int,                 # 形态 B（varint 表）数量
+        "total_entries":  int,                 # A + B + B' 条目总数
         "texts":          [str, ...],          # 去重、按首次出现顺序
         "notes":          [str, ...],
         "tables_a":       [...],               # find_form_a 的完整结果
         "tables_b":       [...],               # find_form_b 的完整结果
+        "form_b_objects":          int,        # 形态 B'（0x518 对象）表数
+        "form_b_object_entries":   int,        # 形态 B' 条目（槽）数
+        "tables_b_objects":        [...],      # find_form_b_objects 的完整结果
       }
     """
     min_entries = kw.get("min_entries", 2)
     max_chars = kw.get("max_chars", DEFAULT_MAX_CHARS)
     max_gap = kw.get("max_gap", DEFAULT_MAX_GAP)
+    min_len = kw.get("min_len", 1)
     text_limit = kw.get("text_limit", DEFAULT_TEXT_LIMIT)
     if not isinstance(text_limit, int) or text_limit < 0:
         text_limit = DEFAULT_TEXT_LIMIT
+    if not isinstance(min_len, int) or min_len < 1:
+        min_len = 1
 
     data = _as_bytes(data)
 
@@ -491,12 +752,17 @@ def analyze(data, **kw):
                            max_chars=max_chars, max_gap=max_gap)
     tables_b = find_form_b(data, min_entries=min_entries,
                            max_chars=max_chars, max_gap=max_gap)
+    tables_obj = find_form_b_objects(data, min_entries=min_entries,
+                                     min_len=min_len)
 
     entries_a = [e for t in tables_a for e in t["entries"]]
     entries_b = [e for t in tables_b for e in t["entries"]]
-    total = len(entries_a) + len(entries_b)
+    entries_obj = [e for t in tables_obj for e in t["entries"]]
+    total = len(entries_a) + len(entries_b) + len(entries_obj)
 
-    all_texts = [e["text"] for e in entries_a] + [e["text"] for e in entries_b]
+    all_texts = ([e["text"] for e in entries_a]
+                 + [e["text"] for e in entries_b]
+                 + [e["text"] for e in entries_obj])
     texts = _uniq(all_texts)
 
     notes = [
@@ -509,18 +775,27 @@ def analyze(data, **kw):
         "那一档；两种都接受，X 一律当不透明字节跳过。",
         "对齐：形态 A 记录头起点、形态 B 的 varint 起点或文本起点必须 16 字节对齐；"
         "真实 dump 里 415/415 条记录满足，用来压掉随机字节里的假头部。",
+        "两种 B 分开算：形态 B = varint 序列化表（变长头 + 空隙式链）；"
+        "形态 B' = 0x518 定长对象（每串一个 1304B 槽，+0 内联 UTF-16、"
+        "+0x410 程序名标题，链判据为槽距严格 == 0x518）。",
         "本次统计：形态 A 表 %d 个 / %d 条记录；形态 B 表 %d 个 / %d 条记录；"
-        "去重后文本 %d 条。" % (len(tables_a), len(entries_a),
-                              len(tables_b), len(entries_b), len(texts)),
+        "形态 B' 表 %d 个 / %d 个槽；去重后文本 %d 条。"
+        % (len(tables_a), len(entries_a), len(tables_b), len(entries_b),
+           len(tables_obj), len(entries_obj), len(texts)),
         "未解释 [u32 hash?] 与条目尾部 trailer 的语义；未解码 EX5 文件体"
         "（体是压缩 + 白化），池明文只来自内存 dump / 序列化侧。",
     ]
-    if not tables_a and not tables_b:
+    if not tables_a and not tables_b and not tables_obj:
         notes.append("未发现任何池表：该窗口可能不含池明文，或池条目少于 "
                      "min_entries=%d 条。" % (min_entries,))
     if not tables_b:
-        notes.append("形态 B 在本输入上命中 0：B 的候选结构（varint + 4 零字节 + "
-                     "type）被形态 A 的头部骨架完全覆盖，已按「先 A 后 B」归到 A。")
+        notes.append("形态 B（varint 表）在本输入上命中 0：B 的候选结构"
+                     "（varint + 4 零字节 + type）被形态 A 的头部骨架完全覆盖，"
+                     "已按「先 A 后 B」归到 A。")
+    if not tables_obj:
+        notes.append("形态 B'（0x518 对象）在本输入上命中 0：未见长度 >= "
+                     "min_entries=%d 的连续槽（槽距严格 0x518 且 +0x410 标题"
+                     "通过「name (SYMBOL,PERIOD)」交叉验证）。" % (min_entries,))
 
     if len(texts) > text_limit:
         notes.append("文本数 %d 超过上限 %d，texts 仅保留前 %d 条（count 仍为总数）。"
@@ -534,6 +809,9 @@ def analyze(data, **kw):
         "notes": notes,
         "tables_a": tables_a,
         "tables_b": tables_b,
+        "form_b_objects": len(tables_obj),
+        "form_b_object_entries": len(entries_obj),
+        "tables_b_objects": tables_obj,
     }
 
 
@@ -585,6 +863,44 @@ def _pack_b(items):
         out += t.encode("utf-16-le")
     while len(out) % RECORD_ALIGN:
         out.append(0x00)
+    return bytes(out)
+
+
+def _pack_b_object(captions, texts, lead=0x40):
+    """构造形态 B'（0x518 定长对象）样本。
+
+    每串一个 FORM_B_OBJ_SIZE 的槽，槽内布局按实测：
+        +0x000 内联 UTF-16LE 文本（NUL 结尾，其余补零到 1KB）
+        +0x400 16B 未解释元数据（用 0x11 填，模拟非零元数据）
+        +0x410 程序名标题（如 "probe_x (EURUSD,H1)"，NUL 结尾）
+    lead 为样本前置零填充长度，用来验证「槽起点不必 16 字节对齐」。
+    """
+    out = bytearray(b"\x00" * lead)
+    for caption, text in zip(captions, texts):
+        slot = bytearray(b"\x00" * FORM_B_OBJ_SIZE)
+        raw = text.encode("utf-16-le")
+        if len(raw) > _OBJ_TEXT_CAP - 2:
+            raise ValueError("文本过长：%r" % (text,))
+        slot[0:len(raw)] = raw
+        slot[_OBJ_META_OFF:_OBJ_META_OFF + _OBJ_META_SIZE] = \
+            b"\x11" * _OBJ_META_SIZE
+        craw = caption.encode("utf-16-le")
+        if len(craw) > _OBJ_CAPTION_MAX - 2:
+            raise ValueError("标题过长：%r" % (caption,))
+        slot[_OBJ_CAPTION_OFF:_OBJ_CAPTION_OFF + len(craw)] = craw
+        out += slot
+    return bytes(out)
+
+
+def _shift_object_slot(data, index, delta, lead=0x40):
+    """把第 index 个 0x518 槽整体后移 delta 字节（其余槽不动），用于破坏槽距。"""
+    out = bytearray(data)
+    slot = lead + index * FORM_B_OBJ_SIZE
+    nxt = slot + FORM_B_OBJ_SIZE
+    body = bytes(out[slot:nxt])
+    out[slot:nxt] = b"\x00" * FORM_B_OBJ_SIZE
+    body = body[:max(0, nxt - (slot + delta))]
+    out[slot + delta:slot + delta + len(body)] = body
     return bytes(out)
 
 
@@ -666,39 +982,181 @@ def _selftest():
     bins = []
     if os.path.isdir(POOL_DUMP_DIR):
         bins = sorted(glob.glob(os.path.join(POOL_DUMP_DIR, "*.bin")))
+    skipped = []
     if not bins:
         print("跳过：dump 不在（%s）" % POOL_DUMP_DIR)
-        print("自检 %d 项通过（第 5 项跳过）" % passed)
-        return passed
+        skipped.append(5)
+    else:
+        windows_hit = 0
+        total_a_tables = total_b_tables = 0
+        total_a_entries = total_b_entries = 0
+        evidence_windows = 0
+        for path in bins:
+            with open(path, "rb") as fh:
+                blob = fh.read()
+            res = analyze(blob)
+            total_a_tables += res["form_a_tables"]
+            total_b_tables += res["form_b_tables"]
+            total_a_entries += sum(len(t["entries"]) for t in res["tables_a"])
+            total_b_entries += sum(len(t["entries"]) for t in res["tables_b"])
+            if res["total_entries"]:
+                windows_hit += 1
+            if DUMP_EVIDENCE_TEXT in res["texts"]:
+                evidence_windows += 1
 
-    windows_hit = 0
-    total_a_tables = total_b_tables = 0
-    total_a_entries = total_b_entries = 0
-    evidence_windows = 0
-    for path in bins:
-        with open(path, "rb") as fh:
-            blob = fh.read()
-        res = analyze(blob)
-        total_a_tables += res["form_a_tables"]
-        total_b_tables += res["form_b_tables"]
-        total_a_entries += sum(len(t["entries"]) for t in res["tables_a"])
-        total_b_entries += sum(len(t["entries"]) for t in res["tables_b"])
-        if res["total_entries"]:
-            windows_hit += 1
-        if DUMP_EVIDENCE_TEXT in res["texts"]:
-            evidence_windows += 1
+        assert evidence_windows >= 1, (
+            "真实 dump 里没找到证据串 %r（窗口 %d，命中窗口 %d）"
+            % (DUMP_EVIDENCE_TEXT, len(bins), windows_hit)
+        )
+        print("PASS 5 真实 dump %d 个窗口：%d 个含池表，%d 个含证据串 %r；"
+              "A 表 %d 个 / %d 条，B 表 %d 个 / %d 条"
+              % (len(bins), windows_hit, evidence_windows, DUMP_EVIDENCE_TEXT,
+                 total_a_tables, total_a_entries,
+                 total_b_tables, total_b_entries))
+        passed += 1
 
-    assert evidence_windows >= 1, (
-        "真实 dump 里没找到证据串 %r（窗口 %d，命中窗口 %d）"
-        % (DUMP_EVIDENCE_TEXT, len(bins), windows_hit)
-    )
-    print("PASS 5 真实 dump %d 个窗口：%d 个含池表，%d 个含证据串 %r；"
-          "A 表 %d 个 / %d 条，B 表 %d 个 / %d 条"
-          % (len(bins), windows_hit, evidence_windows, DUMP_EVIDENCE_TEXT,
-             total_a_tables, total_a_entries, total_b_tables, total_b_entries))
+    # ---- 6. 合成 0x518 对象：3 槽连续 -> 1 表 / 3 条，槽距 0x518 ----
+    obj_caps = ["probe_x (EURUSD,H1)"] * 3
+    obj_texts = ["GTSTR_ALPHA_7f3c", "BRAVO", "CHARLIE"]
+    obj_data = _pack_b_object(obj_caps, obj_texts)
+    obj_tables = find_form_b_objects(obj_data)
+    assert len(obj_tables) == 1, obj_tables
+    obj_t = obj_tables[0]
+    assert obj_t["stride"] == FORM_B_OBJ_SIZE == 0x518, obj_t
+    assert obj_t["start"] == 0x40, obj_t
+    assert obj_t["end"] == 0x40 + 3 * FORM_B_OBJ_SIZE, obj_t
+    obj_entries = obj_t["entries"]
+    assert [e["text"] for e in obj_entries] == obj_texts, obj_entries
+    assert [e["offset"] for e in obj_entries] == \
+        [0x40 + i * FORM_B_OBJ_SIZE for i in range(3)], obj_entries
+    assert [e["program_caption"] for e in obj_entries] == obj_caps, obj_entries
+    assert [e["char_count"] for e in obj_entries] == [len(t) for t in obj_texts]
+    assert all(e["caption_offset"] == e["offset"] + 0x410 for e in obj_entries)
+    # +0x410 处确实是标题串本身（不是别处蹭到的）
+    for e in obj_entries:
+        raw = obj_data[e["caption_offset"]:e["caption_offset"] + 0x60]
+        assert raw.decode("utf-16-le").split("\x00")[0] == "probe_x (EURUSD,H1)", e
+    # analyze 的新键与原键同时成立
+    res_obj = analyze(obj_data)
+    assert res_obj["form_b_objects"] == 1, res_obj
+    assert res_obj["form_b_object_entries"] == 3, res_obj
+    assert res_obj["tables_b_objects"] == obj_tables, res_obj
+    assert set(["form_a_tables", "form_b_tables", "total_entries",
+                "texts", "notes", "tables_a", "tables_b"]).issubset(res_obj)
+    # 非 16 字节对齐的起点也要接受（0x518 不是 16 的倍数，链判据只看槽距）
+    odd_data = _pack_b_object(obj_caps, obj_texts, lead=0x0A)
+    odd_tables = find_form_b_objects(odd_data)
+    assert len(odd_tables) == 1 and odd_tables[0]["start"] == 0x0A, odd_tables
+    assert odd_tables[0]["start"] % RECORD_ALIGN != 0, odd_tables[0]
+    assert len(odd_tables[0]["entries"]) == 3, odd_tables
+    print("PASS 6 合成 0x518 对象 3 槽 -> 1 表 / 3 条，槽距判定 %#x，标题取自 +0x410，"
+          "analyze 新键 form_b_objects=1 / form_b_object_entries=3，"
+          "起点 0x0A（非 16 对齐）同样命中"
+          % obj_t["stride"])
     passed += 1
 
-    print("自检 %d 项通过" % passed)
+    # ---- 7. 槽距被破坏（第 2 槽 +4）：2 槽以上不成链，只留单槽 ----
+    broken_obj = _shift_object_slot(obj_data, 1, 4)
+    assert find_form_b_objects(broken_obj) == [], find_form_b_objects(broken_obj)
+    loose = find_form_b_objects(broken_obj, min_entries=1)
+    assert len(loose) == 3 and all(len(t["entries"]) == 1 for t in loose), loose
+    assert all(t["stride"] == 0x518 for t in loose), loose
+    print("PASS 7 第 2 槽整体后移 4 字节：min_entries=2 命中 0 表；"
+          "min_entries=1 只剩 3 个单槽（槽距判据生效，不硬凑链）")
+    passed += 1
+
+    # ---- 8. +0x410 标题格式不符 -> 候选被拒（交叉验证有效） ----
+    bad_cap = bytearray(obj_data)
+    for i in range(3):
+        c = 0x40 + i * FORM_B_OBJ_SIZE + 0x410
+        bad_cap[c:c + 0x10] = b"\x9a" * 0x10
+    assert find_form_b_objects(bytes(bad_cap)) == [], find_form_b_objects(bytes(bad_cap))
+    # 只坏最后一槽：该槽被拒，前 2 槽仍按 0x518 相邻成链 -> 逐槽交叉验证
+    tail_cap = bytearray(obj_data)
+    c = 0x40 + 2 * FORM_B_OBJ_SIZE + 0x410
+    tail_cap[c:c + 0x10] = b"\x9a" * 0x10
+    tail_tables = find_form_b_objects(bytes(tail_cap))
+    assert len(tail_tables) == 1, tail_tables
+    assert [e["offset"] for e in tail_tables[0]["entries"]] == \
+        [0x40, 0x40 + FORM_B_OBJ_SIZE], tail_tables
+    # 只坏中间那槽：相邻关系被切断，且槽距判据不「凑链」-> 2 槽不成表
+    mid_cap = bytearray(obj_data)
+    c = 0x40 + FORM_B_OBJ_SIZE + 0x410
+    mid_cap[c:c + 0x10] = b"\x9a" * 0x10
+    assert find_form_b_objects(bytes(mid_cap)) == [], find_form_b_objects(bytes(mid_cap))
+    mid_loose = find_form_b_objects(bytes(mid_cap), min_entries=1)
+    assert [e["offset"] for t in mid_loose for e in t["entries"]] == \
+        [0x40, 0x40 + 2 * FORM_B_OBJ_SIZE], mid_loose
+    # 标题形状判据本身也要能区分正反例
+    assert is_program_caption("probe_a (EURUSD,H1)")
+    assert is_program_caption("TLCopyMatrixPro (XAUUSD,M5)")
+    assert is_program_caption("策略副本 (EURUSD,H1)")
+    for bad in ("probe_a EURUSD,H1", "probe_a (EURUSD)", "probe_a (EURUSD,H1",
+                 " (EURUSD,H1)", "probe_a (EURUSD,H1)xx", "\x01 (EURUSD,H1)",
+                 "probe_a (EURUSD,H1,M5)", "probe_a ()"):
+        assert not is_program_caption(bad), bad
+    print("PASS 8 三个标题全改成随机字节 -> 0 表；只坏末槽 -> 该槽被拒、余 2 槽成链；"
+          "只坏中间槽 -> 不成表（槽距不凑链）；is_program_caption 正例 3 / 反例 8")
+    passed += 1
+
+    # ---- 9. 随机 200KB / 全零 200KB -> 0 表，不崩 ----
+    rnd_obj = random.Random(20261129)
+    junk200 = bytes(rnd_obj.randrange(256) for _ in range(200 * 1024))
+    assert find_form_b_objects(junk200) == []
+    assert find_form_b_objects(b"\x00" * (200 * 1024)) == []
+    res_junk = analyze(junk200)
+    assert res_junk["form_b_objects"] == 0, res_junk["form_b_objects"]
+    assert res_junk["form_b_object_entries"] == 0, res_junk["form_b_object_entries"]
+    assert res_junk["tables_b_objects"] == [], res_junk["tables_b_objects"]
+    print("PASS 9 随机 200KB / 全零 200KB：形态 B' 0 表 0 槽，不崩")
+    passed += 1
+
+    # ---- 10. 真实 dump：命中则断言槽距 0x518 且至少 1 条文本可读 ----
+    real_bins = []
+    for d in FORM_B_OBJ_DUMP_DIRS:
+        if os.path.isdir(d):
+            real_bins.extend(sorted(glob.glob(os.path.join(d, "*.bin"))))
+    if not real_bins:
+        print("跳过：真实 dump 不在（%s）"
+              % " ; ".join(FORM_B_OBJ_DUMP_DIRS))
+        skipped.append(10)
+    else:
+        obj_total = 0
+        entry_total = 0
+        readable = 0
+        hit_files = []
+        for path in real_bins:
+            with open(path, "rb") as fh:
+                blob = fh.read()
+            tabs = find_form_b_objects(blob)
+            if tabs:
+                hit_files.append((os.path.basename(path), len(tabs)))
+            obj_total += len(tabs)
+            for t in tabs:
+                assert t["stride"] == FORM_B_OBJ_SIZE, (path, t["stride"])
+                assert t["entries"], (path, t)
+                for e in t["entries"]:
+                    assert e["caption_offset"] == e["offset"] + 0x410, (path, e)
+                    if is_plausible_text(e["text"]):
+                        readable += 1
+                entry_total += len(t["entries"])
+        if obj_total:
+            assert readable >= 1, "命中 %d 个 0x518 对象，但没有一条文本可读" % obj_total
+            assert entry_total >= obj_total, (obj_total, entry_total)
+            print("PASS 10 真实 dump %d 个窗口：命中 %d 个 0x518 对象 / %d 条串"
+                  "（可读 %d 条），槽距均为 %#x；文件 %s"
+                  % (len(real_bins), obj_total, entry_total, readable,
+                     FORM_B_OBJ_SIZE, hit_files))
+        else:
+            print("PASS 10 真实 dump %d 个窗口：0x518 对象命中 0（该形态在这批 dump "
+                  "里没有连续槽，判据待有样本时再验证；不失败）" % len(real_bins))
+        passed += 1
+
+    if skipped:
+        print("自检 %d 项通过（第 %s 项跳过）"
+              % (passed, "/".join(str(i) for i in skipped)))
+    else:
+        print("自检 %d 项通过" % passed)
     return passed
 
 
