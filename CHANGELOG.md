@@ -1959,6 +1959,44 @@ R3 代码页当源文件编码、R4 `bb_bg.bmp` 当锚点、R5 代码镜像「�
 `mql_resource` 73 项、`mql_gtcheck` 7 项；`selftest_new` 45 项；
 `selftest_all` 全量纳入后须 0 失败。
 
+## [1.7.31] - 2026-11-29
+
+### 新增 `mkit/mql_emit.py`：把「骨架」这件可交付物做实（951 行 / 57 项自检）
+
+此前把目标里「输出 MQL 风格源码的反编译骨架」与「反编译出源码」混为一谈，导致该项一直标未达成。
+实际上**骨架可做**，源码不可做 —— 两者是两件事。
+
+- `basis(findings)`：固定 7 项 `{what, present, count, note}`，**缺项也占位**；
+  `pool` 空时明写「未取到运行时池：代码里的字面量无法还原」；
+  `bytecode` / `symbols` 恒 `present=False`（依据 E1/E6/E7）
+- `emit_skeleton(findings, style="mq5")`：六段固定结构
+  1) 头注释块：**第一句就写「本文件是骨架，不是反编译输出」** + 生成依据 + 缺失项
+  2) `#property` 段（**整段注释掉**）
+  3) 资源/依赖：`// #resource "..."` 与 `// iCustom(...)` 注释行
+  4) 常量区：池串里标识符/路径/URL → `// const string S_xxx = "...";`
+  5) `OnInit/OnTick/OnStart` 三空壳 + 每个 3 条 TODO
+  6) 不可达声明（VM 字节码/符号表不存在、JIT）+ A1–F11 依据编号索引
+- **编号内容寻址**：`S_` + sha256 前 8 位。理由：按排序位置编号会被"插入一个串"整体推移，
+  内容寻址则同串永远同号 —— 已实测「打乱池顺序编号不变、追加串不改旧编号」
+- `emit_report()`：`{skeleton_chars, sections, missing, honest_notes, basis, counts, section_line_counts}`
+
+### 防伪造的硬约束（写进自检）
+
+- 断言输出**不含任何非注释行**
+- 断言**不存在以 `void `/`int `/`double `/`bool `/`string ` 开头行**
+- 断言**无 `if/for/while/switch` 行**
+- `#property` 与三个入口**一律注释化** —— 若写成真 `void OnInit(){}` 或真 `#property`，
+  会在 MQL 编辑器里冒充「可编译的真实程序」，违背「骨架 ≠ 输出」的定位
+
+**这说明一件事**：`mqldec.emit_mql()` 仍抛 `NotImplementedError`（那才是"反编译出源码"，不可达），
+而 `mql_emit.emit_skeleton()` 输出的是**另一件东西** —— 已确证信息的 MQL 风格轮廓。
+两者不矛盾，前者是目标，后者是可交付的中间产物。
+
+### 验证
+
+`mql_emit` 57 项自检全过（空输入仍出 5067 字符骨架且列全缺失项；同输入两次逐字节一致；
+中文与 `Indicators\X.ex5` 往返不破）；`selftest_new` 45 项；`selftest_all` 0 失败。
+
 ## [1.7.30] - 2026-11-29
 
 ### 壳解密实测：**静态不可行**（体解码的唯一入口已摸到底）

@@ -51,6 +51,7 @@ __all__ = [
     "vhdx",
     "autodetect",
     "mql",
+    "mql_emit",
     "mql_exec",
     "mql_load",
     "mql_gtcheck",
@@ -166,6 +167,7 @@ MODULE_DOC = {
     "mql_gtcheck": "ground truth 验收器（用已编译源码的字面量命中率验收，不靠字节相等）",
     "mql_load": "运行时只读取池（只读扫描 terminal64 私有区；无权限抛错不返回空）",
     "mql_exec": "执行期代码页定位（(池串VA&~0xFFF)-0x1000 + 七判据逐条明细）",
+    "mql_emit": "MQL 风格源码骨架（全注释占位；明确声明非反编译输出）",
 }
 
 
