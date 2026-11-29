@@ -1,4 +1,4 @@
-﻿<!-- ESK · Calmgh06 -->
+<!-- ESK · Calmgh06 -->
 # 功能覆盖矩阵
 
 对照 [LovelyCarve v1.3.0](https://github.com/LovelyTeams/LovelyCarve) 的能力面，逐项标注 ESK 的状态。
@@ -18,7 +18,7 @@
 |---|:---:|:---:|---|
 | RAW / DD / IMG / BIN | ✅ | **[*]** | `image.Image` |
 | E01 / Ex01（EWF） | ✅ | **[*]** | `image.Image` + `ewf` + `ewf_external` |
-| EX4 / EX5（MetaTrader MQL 程序） | ✅ | **[~]** | 10 个 `mql_*` 模块：**头部/资源表/串池/代码页定位/GT 验收** 均经真实样本核实；**运行时取池 `mql_load` 已实盘复验通过**（TL 494/副本、jaccard 0.915、1.8–2.1s；GT 20/20）（179 样本 + 198 次编译 + 99 次同源编译）。**明确不可达**：体解码（静态判死：`.rdata` 821 槽 RVA 混淆表 + 逐函数内联解密）、**MQL VM 字节码（目标物不存在：build 6361 装入即 JIT 成原生 x64）**、**可读 MQ5 源码（符号表编译后不存在）**。详见 `docs/MQL_FINDINGS.md` |
+| EX4 / EX5（MetaTrader MQL 程序） | ✅ | **[~]** | 16 个 `mql_*` 模块 + 原生镜像三件套 `x64lift` / `x64sem` / `mql_dyn`：**头部/资源表/串池/代码页定位/GT 验收** 均经真实样本核实；**运行时取池 `mql_load` 已实盘复验通过**（TL 494/副本、jaccard 0.915、1.8–2.1s；GT 20/20）（179 样本 + 198 次编译 + 99 次同源编译）。**原生 x64 镜像骨架**：`x64lift` 边界 = `call` 目标 ∪ `jmp` 间址目标 ∪ 文件首，实测 **138 函数**（prologue 只作 evidence，旧口径 231）、`call` 解析率 **96.58%**（5,786/5,991，镜像内 3,902 条落到 138 个目标）；`x64sem` 在其上做**函数↔字符串语义标签**（结构扫描索引 496 对象下：455 引用点 / 187 对 / 39 函数 / 132 串）。**明确不可达**：体解码（静态判死：`.rdata` 821 槽 RVA 混淆表；R11 已否掉「函数体被加密」）、**MQL VM 字节码（目标物不存在：build 6361 装入即 JIT 成原生 x64；`.cod1` 882 条 8B 入口表是现成 VM 入口枚举）**、**可读 MQ5 源码（符号表编译后不存在）**；装入全程对 `.text/.cod0/.cod2` 写入 **0** 次 ⇒ 反射式 loader + VM 解释执行。详见 `docs/MQL_FINDINGS.md` |
 | VMDK（拆分/单文件） | ✅ | **[*]** | `ext/ans_c02vm2.py`、`ext/webvm3_dev.py` |
 | VHD / VHDX | ✅ | **[*]** | `vhdx`（VHD 双页脚+`cxsparse`+BAT+位图，fixed/dynamic/differencing；VHDX 双头与双区域表 CRC-32C、元数据 6 项、BAT 位域；**差分父盘链只解析不合并**，不做 log 重放） |
 | QCOW2 | ✅ | **[*]** | `vdisk.Qcow2`（v2/v3） |
@@ -142,6 +142,9 @@
 | 文件雕刻（14 种） | ✅ | **[*]** | `carve`（**16 种**，多 2 种） |
 | 插件系统（LPP v2） | ✅ | `[ ]` | `[-]` 不做，见文末 |
 | CLI + JSONL 会话 | ✅ | **[*]** | `esk_cli.py`（images / fs / hash / search / carve / luks / schema / session） |
+| 原生 x64 镜像语义还原骨架 | ❌ | **[*]** | `x64lift`（依赖 capstone，可选）：线性反汇编 + 函数切分（`call` 目标 ∪ `jmp` 间址目标 ∪ 文件首 → 405,504 B 镜像实测 **138 函数 / 83,331 指令 / 覆盖 1.000**）+ 基本块 + 调用图（`call` 解析率 **96.58%**）+ 串归属 + 伪代码骨架；**不做表达式重建/类型推断/变量名/控制流结构化** |
+| 函数↔字符串语义标签 | ❌ | **[*]** | `x64sem`（依赖 capstone，可选）：复用 `x64lift` 的反汇编，把 `movabs reg,<obj+8>/<obj+4>` 的串引用归属到函数并打标签（`order_types` / `symbol_alias_table` / `status_messages` / `lot_settings` / `ui_assets`）；**标签是启发式归类，不是语义证明** |
+| 运行期只读内存最小面 | ❌ | **[*]** | `mql_dyn`（`find` / `image_base` / `read_at` / `patch_byte` / `restore_byte`；写内存必须 `finally` 逐字节复原，自检覆盖） |
 | Dokany 只读挂载 | ✅ | `[-]` | 不做，见文末 |
 
 ## 七、ESK 相对 LovelyCarve 的独有能力
@@ -158,6 +161,7 @@
 | **HEIC/HEIF 纯 Python 解码** | ✅ `heif` | 用第三方 |
 | **q13 判据：±1 通道差占比量化** | ✅ | ❌ |
 | **EWF 头部哈希字段解析** | ✅ | ✅ |
+| **原生 x64 镜像语义还原 + 函数↔串标签（MQL EA 的 JIT 代码）** | ✅ `x64lift` + `x64sem` | ❌ |
 
 ## 八、不做的部分
 

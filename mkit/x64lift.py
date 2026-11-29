@@ -24,26 +24,25 @@ MQL 关键字，也**不可编译**。这是刻意的：MQL 源码级语义（�
 --------
 * ``X64LiftError(ValueError)``                —— 调用方错误（入参类型不对 / capstone 缺失）
 * ``disasm(data, base=0, limit=None)``        —— 线性反汇编 → ``[{addr,size,mnemonic,op_str,bytes}]``
-* ``find_functions(data, base=0)``            —— 三线索合并定函数 → ``[{start,end,evidence}]``
+* ``find_functions(data, base=0)``            —— call/jmp 目标定边界（prologue 仅加分）→ ``[{start,end,evidence}]``
 * ``basic_blocks(insns)``                     —— 按跳转/call/ret 切块 → ``[{start,end,insn_count,insns}]``
-* ``call_graph(funcs, insns)``                —— 调用目标 → 调用者集合 ``{target: [caller_start,...]}``
+* ``call_graph(funcs, insns)``                —— 调用目标（寄存器常量传播）→ ``{target: [caller_start,...]}``
+* ``attribute_strings(data, funcs, pool_region, strings)`` —— 串常量（obj+8/obj+4）归属到函数
 * ``pseudo(func, insns)``                     —— 伪代码骨架文本（逐块注释 + 关键指令）
 * ``report_mirror(data, base=0)``             —— 一键统计（函数数 / 指令数 / 平均长度）
 
 ``disasm`` 的 ``limit`` 是**指令条数上限**（``None`` 表示不限），不是字节数。
 
-三条函数线索（``find_functions``）
----------------------------------
-1. **prologue 模式**：函数序言字节特征（``push rbp`` / ``sub rsp,imm`` /
-   ``mov [rsp+x],rbx`` / ``push rbx`` …）。**注意**：本样本里 JIT 代码普遍没有
-   ``push rbp; mov rbp,rsp`` 的标准帧，所以序言表必须包含「无帧指针」形态。
-2. **``ret`` / ``int3`` 收尾**：终结指令之后的下一条（非 ``int3`` 填充）是候选起点。
-3. **直接 ``call`` / ``jmp`` 目标**：``call rel32`` / ``jmp rel32`` 的立即数落回镜像
-   范围内的地址是候选起点。
+函数边界（``find_functions``）
+------------------------------
+**边界集合 = ``call`` 目标 ∪ ``jmp`` 目标 ∪ 文件首**，全都经轻量线性数据流还原
+（``movabs reg,imm64`` / ``mov reg,reg``，``call`` 后按 MSVC ABI 作废
+rax/rcx/rdx/r8–r11、保留 rbx/rbp/rsi/rdi/r12–r15）。``jmp`` 只取寄存器间址的
+**尾调用**目标，普通 ``jmp rel32`` 是函数内分支、不算起点。``end`` 取下一个边界
+（最后一个到文件尾）。
 
-三条线索合并成候选起点集合后，从每个起点向后扫描到第一个 ``ret``（或真实
-``int3`` 尾巴）定出 ``end``；落在这段窗口内的其它候选起点被**吸收**（只并入
-``evidence``，不单独成函数）。
+**prologue 字节特征仅作 ``evidence`` 加分项**，不作起点：本样里 prologue 命中
+500+ 处，绝大多数落在函数体内部，当起点会把函数数从真实的 138 高估到 231。
 
 本模块**不做什么**（这一节比上面重要）
 ------------------------------------
@@ -51,10 +50,12 @@ MQL 关键字，也**不可编译**。这是刻意的：MQL 源码级语义（�
 2. **不做类型推断**：不判断某个寄存器/栈槽是 int / double / 指针 / 结构体。
 3. **不恢复变量名 / 函数名**：符号表在 JIT 之后不存在，全部用地址占位。
 4. **不做控制流结构化**：不生成 ``if/while/for`` 嵌套；只按块线性罗列并标注跳转目标。
-5. **不做过程间分析**：``call_graph`` 只给出可静态解析的边；JIT 代码里绝大多数
-   ``call`` 是「寄存器间址」（``call rax``，经函数指针表），静态无法定目标——这些边
-   直接缺失，不猜。少数能通过「同函数内近邻 ``lea reg,[rip+X]`` / ``movabs reg,imm``
-   回填寄存器」启发式解析的，才计入（并明确标注为启发式）。
+5. **不做完整过程间分析**：``call_graph`` 只给出可静态解析的边。JIT 代码里
+   ``call`` 全部是「寄存器间址」（``call rax``，经函数指针表），但目标寄存器在本函数
+   内由 ``movabs reg,imm64`` / ``mov reg,reg`` 装入常量；本模块用**轻量线性数据流**
+   （见下）把这类目标还原成静态边。``call`` 之后按 MSVC ABI 作废
+   rax/rcx/rdx/r8–r11，保留 rbx/rbp/rsi/rdi/r12–r15（证据：``mov rsi,rcx`` 存首参）。
+   跨块、被内存改写、跨函数继承的别名仍会解析不出——这是可接受的失真，不猜。
 6. **不保证语义完整、不保证可编译**：本模块输出是「骨架」，用于人工快速定位
    关键调用/比较/分支，而不是可运行的还原结果。
 
@@ -62,15 +63,24 @@ MQL 关键字，也**不可编译**。这是刻意的：MQL 源码级语义（�
 -------------------------
 * 405,504 B 代码镜像（熵 6.095）：线性反汇编 **100% 覆盖**（无非法字节），约 8.3 万条
   指令；``ret`` 152 个、``int3`` 83 个；``call`` 5991 个**全部为寄存器间址**
-  （``call r8/rax/r9…``），``e8 rel32`` 直接调用为 **0**。``jmp`` 1795 个（多为直接）。
+  （``call r8/rax/r9…``），``e8 rel32`` 直接调用为 **0**。``jmp`` 1795 个（1763 直接、
+  20 寄存器间址、12 内存间址）。
+* 寄存器常量传播实测：5991 条 ``call`` 里约 96.6% 的目标寄存器能在本函数内被
+  ``movabs reg,imm64`` / ``mov reg,reg`` 线性数据流还原（``movabs rax,<tgt>; call rax``
+  或把指针装进 r13/rsi 反复 call）；还原出的**镜像内不同目标恰好 138 个**，即真实
+  函数数。prologue 字节模式命中 500+ 处、绝大多数落在函数体内部，因此**只能当
+  evidence 加分项**，不能当函数起点（旧实现据此数出 231 个函数，偏多）。
+* 串常量池在 p1（``0x22527903000`` 起 118,784 B）：对象布局 ``obj+0=type(2)``、
+  ``obj+4=len``、``obj+8=UTF-16 文本``；代码用 ``movabs reg,<obj+8>`` 或
+  ``movabs reg,<obj+4>`` 取址，**``obj+0`` 恒不出现**。p4（``0x2253304B000``）里的
+  ``0x225332F2B60`` 是运行时上下文句柄，必须特判、不当串地址。
 * 4096 B 代码页（熵 5.476，七判据全部命中）：900 条指令；``call`` 54 个同样全是
   寄存器间址；``addsd/movapd`` 出现，说明混有浮点 SIMD 代码。
-这两点决定了：真实镜像上的 ``find_functions`` 主要靠「序言 + ``ret``/``int3`` +
-``jmp`` 目标」，``call_graph`` 的真实静态边几乎为空——这是如实结论，不是 bug。
 """
 
 from __future__ import annotations
 
+import bisect
 import re
 
 try:  # capstone 为可选依赖（requirements.txt 标注「按需」）
@@ -93,9 +103,11 @@ __all__ = [
     "find_functions",
     "basic_blocks",
     "call_graph",
+    "attribute_strings",
     "pseudo",
     "report_mirror",
     "PROLOGUE_PATTERNS",
+    "CONTEXT_HANDLE",
 ]
 
 _MODULE_TAG = "ESK x64lift · 语义还原骨架 · 非反编译器"
@@ -268,22 +280,171 @@ def _has_immediate(op_str):
 
 
 # ------------------------------------------------------------------
+# 内部：寄存器常量传播（轻量线性数据流）
+# ------------------------------------------------------------------
+# p4 里的运行时上下文句柄：不是串地址，串归属时特判跳过。
+CONTEXT_HANDLE = 0x225332F2B60
+
+# MSVC x64 ABI：call 之后作废易失寄存器，保留被调用者保存寄存器。
+_CALLER_CLOBBER = ("rax", "rcx", "rdx", "r8", "r9", "r10", "r11")
+_CALLEE_SAVED = ("rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15")
+
+# 不写第一个操作数（或根本不是「写 GPR」）的助记符。
+_NON_WRITE = frozenset(
+    {
+        "cmp", "test", "push", "call", "jmp", "ret", "retf", "nop", "int3",
+        "hlt", "ud2", "bt", "ucomisd", "comisd", "addsd", "subsd", "mulsd",
+        "divsd", "movsd", "movapd", "movaps", "movups", "movss", "cvtsi2sd",
+        "cvttsd2si", "xorps", "pxor", "andpd", "orps", "prefetch", "lea",
+    }
+)
+
+_REG_CANON = None
+
+
+def _reg_canon_map():
+    """构造「寄存器名 → 64 位规范名」映射（eax→rax、r8d→r8 等）。"""
+    global _REG_CANON
+    if _REG_CANON is not None:
+        return _REG_CANON
+    c = {}
+    base64 = ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp"]
+    base64 += ["r%d" % i for i in range(8, 16)]
+    for r in base64:
+        c[r] = r
+        if r.startswith("r") and r[1:].isdigit():
+            c[r + "d"] = r
+            c[r + "w"] = r
+            c[r + "b"] = r
+    c.update(
+        {
+            "eax": "rax", "ebx": "rbx", "ecx": "rcx", "edx": "rdx",
+            "esi": "rsi", "edi": "rdi", "ebp": "rbp", "esp": "rsp",
+            "ax": "rax", "bx": "rbx", "cx": "rcx", "dx": "rdx",
+            "si": "rsi", "di": "rdi", "bp": "rbp", "sp": "rsp",
+            "al": "rax", "ah": "rax", "bl": "rbx", "bh": "rbx",
+            "cl": "rcx", "ch": "rcx", "dl": "rdx", "dh": "rdx",
+            "sil": "rsi", "dil": "rdi", "bpl": "rbp", "spl": "rsp",
+        }
+    )
+    _REG_CANON = c
+    return c
+
+
+def _canon_reg(reg_id):
+    """capstone 寄存器 id → 64 位规范名（非 GPR 返回 ``None``）。"""
+    if reg_id is None:
+        return None
+    nm = _md().reg_name(reg_id)
+    return _reg_canon_map().get(nm)
+
+
+def _gpr_written(insn_obj):
+    """若该指令显式写一个 GPR（作为目的），返回其规范名；否则 ``None``。"""
+    if insn_obj is None or not insn_obj.operands:
+        return None
+    m = insn_obj.mnemonic
+    if m in _NON_WRITE or m.startswith("j"):
+        return None
+    op = insn_obj.operands[0]
+    if op.type != X86_OP_REG:
+        return None
+    return _canon_reg(op.reg)
+
+
+def _dataflow_targets(insns, reset_addrs=None):
+    """轻量线性数据流：还原 ``call`` / ``jmp`` 的目标地址。
+
+    ``insns`` 是按地址升序的 capstone 指令对象序列。返回
+    ``{addr: (mnemonic, target_or_None)}``，仅收录 ``call`` / ``jmp`` 指令。
+
+    规则：
+    * ``movabs reg, imm64`` / ``mov reg, imm`` → 记录 ``reg = imm``；
+    * ``mov reg, reg2`` → 若 ``reg2`` 已知则复制常量，否则作废 ``reg``；
+    * ``lea reg, [rip+disp]`` → 记录绝对地址（附带启发式）；
+    * 其余写 GPR 的指令 → 作废该寄存器；
+    * ``call`` 处用登记表解析目标寄存器；解析后作废 rax/rcx/rdx/r8–r11，
+      保留 rbx/rbp/rsi/rdi/r12–r15（MSVC ABI）；
+    * ``ret`` / ``int3`` 以及 ``reset_addrs`` 中的地址清空整张表（函数边界）。
+    """
+    out = {}
+    regmap = {}
+    reset_addrs = reset_addrs or ()
+    for ins in insns:
+        if ins.address in reset_addrs:
+            regmap = {}
+        m = ins.mnemonic
+        if m in ("call", "jmp"):
+            op = ins.operands[0] if ins.operands else None
+            tgt = None
+            if op is not None:
+                if op.type == X86_OP_IMM:
+                    tgt = op.imm
+                elif op.type == X86_OP_REG:
+                    r = _canon_reg(op.reg)
+                    if r is not None and r in regmap:
+                        tgt = regmap[r]
+            out[ins.address] = (m, tgt)
+            if m == "call":
+                for r in _CALLER_CLOBBER:
+                    regmap.pop(r, None)
+            continue
+        if m in ("mov", "movabs") and len(ins.operands) >= 2:
+            dst, src = ins.operands[0], ins.operands[1]
+            if dst.type == X86_OP_REG:
+                d = _canon_reg(dst.reg)
+                if d is not None:
+                    if src.type == X86_OP_IMM:
+                        regmap[d] = src.imm
+                        continue
+                    if src.type == X86_OP_REG:
+                        s = _canon_reg(src.reg)
+                        if s is not None and s in regmap:
+                            regmap[d] = regmap[s]
+                        else:
+                            regmap.pop(d, None)
+                        continue
+                    regmap.pop(d, None)
+            continue
+        if m == "lea" and len(ins.operands) >= 2:
+            dst, src = ins.operands[0], ins.operands[1]
+            if dst.type == X86_OP_REG:
+                d = _canon_reg(dst.reg)
+                if (
+                    src.type == X86_OP_MEM
+                    and src.mem.base == X86_REG_RIP
+                    and d is not None
+                ):
+                    regmap[d] = ins.address + ins.size + src.mem.disp
+                    continue
+                if d is not None:
+                    regmap.pop(d, None)
+            continue
+        w = _gpr_written(ins)
+        if w is not None:
+            regmap.pop(w, None)
+        if m in ("ret", "retf", "int3"):
+            regmap = {}
+    return out
+
+
+# ------------------------------------------------------------------
 # 公共：find_functions
 # ------------------------------------------------------------------
 def find_functions(data, base=0):
-    """用「序言模式 + ``ret``/``int3`` 收尾 + 直接 ``call``/``jmp`` 目标」三线索定函数。
+    """用「``call`` 目标 + ``jmp`` 目标 + 文件首」定函数边界，prologue 只当 evidence。
 
     返回 ``list[dict]``，每个 ``{"start", "end", "evidence"}``：
 
     * ``start`` / ``end``：函数在运行时地址空间的半开区间 ``[start, end)``
-    * ``evidence``：``list[str]``，命中的线索名（如 ``"prologue:sub_rsp_imm8"``、
-      ``"after_ret"``、``"target_jmp"``、``"base"``）
+    * ``evidence``：``list[str]``，加分线索（``"base"`` / ``"target_call"`` /
+      ``"target_jmp"`` / ``"prologue:<name>"``）
 
-    只保留「起点落在一条已成功解码的指令边界上」的候选，避免把指令中间偶然出现的
-    序言字节当成函数头。``end`` 取从起点向后第一个 ``ret``（或非填充的 ``int3``
-    尾巴）；窗口内其它候选起点被吸收（只并入 ``evidence``）。
+    边界集合 = 数据流还原出的 ``call`` 目标 ∪ 寄存器间址 ``jmp``（尾调用）目标 ∪
+    文件首，且只保留落在指令边界上的地址。``end`` 取下一个边界（最后一个到文件尾）。
 
-    这是**启发式切分**：无符号表、无递归下降、无异常表参与，函数边界可能偏大或偏小。
+    **prologue 字节模式仅作 evidence 加分项**：真实镜像里 prologue 命中 500+ 处，
+    绝大多数位于函数体内部，若当作起点会严重高估函数数（旧实现数出 231，实际 138）。
     """
     data = _coerce_data(data)
     if not isinstance(base, int) or base < 0:
@@ -296,79 +457,58 @@ def find_functions(data, base=0):
         return []
 
     addr_index = {ins.address: idx for idx, ins in enumerate(det)}
-    starts = {}
+    hi = base + len(data)
 
-    def _add(addr, ev):
-        starts.setdefault(addr, set()).add(ev)
+    # ---- 边界线索：call / jmp 目标（经轻量寄存器常量传播还原） ----
+    targets = _dataflow_targets(det)
+    # 只把「寄存器间址的 jmp」（尾调用，``jmp rax``）当边界；直接 ``jmp rel32`` 是
+    # 函数内分支，不能当函数起点，否则会把每个基本块都当成一个函数。
+    jmp_reg_addrs = set()
+    for ins in det:
+        if (
+            ins.mnemonic == "jmp"
+            and ins.operands
+            and ins.operands[0].type == X86_OP_REG
+        ):
+            jmp_reg_addrs.add(ins.address)
+    call_targets = set()
+    jmp_targets = set()
+    for addr, (mnem, tgt) in targets.items():
+        if tgt is None or not (base <= tgt < hi):
+            continue
+        if mnem == "call":
+            call_targets.add(tgt)
+        elif mnem == "jmp" and addr in jmp_reg_addrs:
+            jmp_targets.add(tgt)
 
-    # ---- 线索 1：prologue 模式（仅在指令边界上认） ----
+    # ---- prologue：仅作为 evidence 加分项（在指令边界上认） ----
+    prologue_hits = {}
     for name, pat in PROLOGUE_PATTERNS:
         pos = 0
-        plen = len(pat)
         while True:
             j = data.find(pat, pos)
             if j < 0:
                 break
             a = base + j
             if a in addr_index:
-                _add(a, "prologue:" + name)
+                prologue_hits.setdefault(a, set()).add("prologue:" + name)
             pos = j + 1
 
-    # ---- 线索 2：ret / int3 之后的下一条（跳过 int3 填充） ----
-    _add(base, "base")
-    for idx, ins in enumerate(det):
-        if ins.mnemonic in ("ret", "retf", "int3"):
-            nxt = idx + 1
-            if nxt < len(det):
-                nins = det[nxt]
-                if nins.mnemonic not in _PADDING:
-                    _add(nins.address, "after_" + ins.mnemonic)
+    boundaries = sorted((call_targets | jmp_targets | {base}) & set(addr_index))
 
-    # ---- 线索 3：直接 call / jmp 目标 ----
-    hi = base + len(data)
-    for ins in det:
-        if ins.mnemonic in ("call", "jmp") and ins.operands:
-            op = ins.operands[0]
-            if op.type == X86_OP_IMM and base <= op.imm < hi:
-                _add(op.imm, "target_" + ins.mnemonic)
-
-    # ---- 合并候选，扫描定界 ----
-    cand = sorted(starts)
     funcs = []
-    i = 0
-    n = len(cand)
-    while i < n:
-        s = cand[i]
-        if s not in addr_index:
-            i += 1
-            continue
-        idx0 = addr_index[s]
-        end = None
-        j = idx0
-        while j < len(det):
-            ins = det[j]
-            if j > idx0 and ins.mnemonic in ("ret", "retf"):
-                end = ins.address + ins.size
-                break
-            if j > idx0 and ins.mnemonic == "int3":
-                # 连续 int3 视为填充尾巴：函数在其前结束
-                if j + 1 < len(det) and det[j + 1].mnemonic == "int3":
-                    end = ins.address
-                else:
-                    end = ins.address + ins.size
-                break
-            j += 1
-        if end is None:
-            end = det[-1].address + det[-1].size
-
-        evidence = set(starts[s])
-        k = i + 1
-        while k < n and cand[k] < end:
-            evidence |= starts[cand[k]]
-            k += 1
-
-        funcs.append({"start": s, "end": end, "evidence": sorted(evidence)})
-        i = k
+    nsc = len(boundaries)
+    for i, s in enumerate(boundaries):
+        end = boundaries[i + 1] if i + 1 < nsc else hi
+        ev = set()
+        if s == base:
+            ev.add("base")
+        if s in call_targets:
+            ev.add("target_call")
+        if s in jmp_targets:
+            ev.add("target_jmp")
+        ev |= prologue_hits.get(s, set())
+        funcs.append({"start": s, "end": end, "evidence": sorted(ev)})
 
     return funcs
 
@@ -430,61 +570,31 @@ def basic_blocks(insns):
 # ------------------------------------------------------------------
 # 公共：call_graph
 # ------------------------------------------------------------------
-def _resolve_reg_call_target(call_ins, insns, addr_pos, func_start, window=12):
-    """启发式：``call reg`` 的 register 若在同函数近邻被 ``lea reg,[rip+X]`` 或
-    ``mov/movabs reg, imm`` 写过，则回填成静态目标。找不到返回 ``None``。
-
-    这是**一步回填**，不做数据流；跨块 / 复写 / 别名一律解析不出，属可接受的失真。
-    """
-    obj = _decode_one(call_ins)
-    if obj is None or not obj.operands:
-        return None
-    op = obj.operands[0]
-    if op.type != X86_OP_REG:
-        return None
-    want_reg = op.reg
-
-    k = addr_pos - 1
-    steps = 0
-    while k >= 0 and steps < window:
-        prev = insns[k]
-        if prev["addr"] < func_start:
-            break
-        pobj = _decode_one(prev)
-        if pobj is not None and pobj.operands:
-            p0 = pobj.operands[0]
-            if p0.type == X86_OP_REG and p0.reg == want_reg:
-                if pobj.mnemonic == "lea" and len(pobj.operands) > 1:
-                    mem = pobj.operands[1]
-                    if mem.type == X86_OP_MEM and mem.mem.base == X86_REG_RIP:
-                        return prev["addr"] + prev["size"] + mem.mem.disp
-                if pobj.mnemonic in ("mov", "movabs"):
-                    if len(pobj.operands) > 1 and pobj.operands[1].type == X86_OP_IMM:
-                        return pobj.operands[1].imm
-        k -= 1
-        steps += 1
-    return None
-
-
 def call_graph(funcs, insns):
     """构建「调用目标 → 调用者起点集合」。
 
     返回 ``{target_addr: [caller_start, ...]}``（调用者按 ``funcs`` 的区间归属，
     列表去重并升序）。
 
-    说明：真实 JIT 镜像里 ``call`` 几乎全是 ``call reg``（寄存器间址），可静态解析的
-    边极少甚至为空——这是如实结论。能解析的两类：
-    1. ``call rel32``（立即数目标）；
-    2. 同函数近邻 ``lea reg,[rip+X]`` / ``mov/movabs reg,imm`` 回填的 ``call reg``（启发式）。
+    真实 JIT 镜像里 ``call`` 全是 ``call reg``（寄存器间址），但目标寄存器在本函数内
+    由 ``movabs reg,imm64`` / ``mov reg,reg`` 装入常量；这里用与 ``find_functions``
+    一致的**轻量线性数据流**还原目标（``call`` 后按 MSVC ABI 作废
+    rax/rcx/rdx/r8–r11，保留 rbx/rbp/rsi/rdi/r12–r15），数据流在每个函数起点复位。
+    解析出的目标可能是镜像外的 API 地址——照样计入（调用者已知即可）。
     """
     if not insns:
         return {}
     insns = sorted(insns, key=lambda x: x["addr"])
-    pos = {ins["addr"]: idx for idx, ins in enumerate(insns)}
+
+    objs = []
+    for ins in insns:
+        obj = _decode_one(ins)
+        if obj is not None:
+            objs.append(obj)
+    reset = {f["start"] for f in funcs}
+    targets = _dataflow_targets(objs, reset_addrs=reset)
 
     spans = sorted((f["start"], f["end"]) for f in funcs)
-    import bisect
-
     span_starts = [s for s, _e in spans]
 
     def enclosing(addr):
@@ -497,25 +607,123 @@ def call_graph(funcs, insns):
         return None
 
     edges = {}
-    for ins in insns:
-        if ins["mnemonic"] != "call":
+    for addr, (mnem, target) in targets.items():
+        if mnem != "call" or target is None:
             continue
-        obj = _decode_one(ins)
-        target = None
-        caller = enclosing(ins["addr"])
-        if obj is not None and obj.operands:
-            op = obj.operands[0]
-            if op.type == X86_OP_IMM:
-                target = op.imm
-            elif op.type == X86_OP_REG and caller is not None:
-                target = _resolve_reg_call_target(
-                    ins, insns, pos[ins["addr"]], caller
-                )
-        if target is None or caller is None:
+        caller = enclosing(addr)
+        if caller is None:
             continue
         edges.setdefault(target, set()).add(caller)
 
     return {t: sorted(v) for t, v in sorted(edges.items())}
+
+
+# ------------------------------------------------------------------
+# 公共：attribute_strings（串常量归属）
+# ------------------------------------------------------------------
+def attribute_strings(data, funcs, pool_region, strings):
+    """把串池里的字符串对象归属到引用它的函数。
+
+    参数
+    ----
+    data        : 代码镜像 bytes（与 ``find_functions`` 同一段）
+    funcs       : ``find_functions`` 的返回值（用于确定 base 与归属区间）
+    pool_region : 串池所在区间 ``(base, size)``（也接受单个 base）；``None`` 表示不
+                  限定区间。串常量实测在 p1（``0x22527903000``），不在 p4。
+    strings     : 字符串对象列表/字典。元素可为 ``{"addr": int, "text": str}``、
+                  ``(addr, text)`` 或直接的 ``int`` 地址；也接受 ``{addr: text}``。
+
+    引用模式
+    --------
+    代码用 ``movabs reg, <p1 内地址>`` 取串地址，取的是对象头之后：
+    ``obj+8``（UTF-16 文本指针，常见）或 ``obj+4``（长度字段）；**``obj+0`` 恒不出现**。
+    因此给定 ``imm``，若 ``imm-8`` 或 ``imm-4`` 命中对象基址即归属该串。
+    p4 的运行时上下文句柄 :data:`CONTEXT_HANDLE`（``0x225332F2B60``）特判跳过。
+
+    返回
+    ----
+    ``{func_start: [{"addr", "text", "via", "ref"}, ...]}``（按对象地址升序）。
+    """
+    data = _coerce_data(data)
+    if not data or not funcs:
+        return {}
+
+    # ---- 归一化 strings → {obj_addr: text} ----
+    smap = {}
+    if isinstance(strings, dict):
+        for k, v in strings.items():
+            smap[int(k)] = v if isinstance(v, str) else None
+    else:
+        for item in strings or []:
+            if isinstance(item, dict):
+                a = item.get("addr", item.get("address"))
+                if a is not None:
+                    smap[int(a)] = item.get("text")
+            elif isinstance(item, (tuple, list)):
+                if len(item) >= 1:
+                    smap[int(item[0])] = item[1] if len(item) > 1 and isinstance(item[1], str) else None
+            else:
+                smap[int(item)] = None
+
+    # ---- 归一化 pool_region → (pbase, pend) ----
+    if pool_region is None:
+        pbase = pend = None
+    elif isinstance(pool_region, (tuple, list)):
+        pbase = int(pool_region[0])
+        pend = pbase + int(pool_region[1])
+    else:
+        pbase = int(pool_region)
+        pend = None
+
+    funcs_sorted = sorted(funcs, key=lambda f: f["start"])
+    starts = [f["start"] for f in funcs_sorted]
+
+    def enclosing(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i < 0:
+            return None
+        f = funcs_sorted[i]
+        if f["start"] <= addr < f["end"]:
+            return f["start"]
+        return None
+
+    objset = set(smap)
+    base = starts[0]
+    insns = _decode_detailed(data, base)
+
+    out = {}
+    for ins in insns:
+        if ins.mnemonic not in ("mov", "movabs") or len(ins.operands) < 2:
+            continue
+        if ins.operands[0].type != X86_OP_REG:
+            continue
+        if ins.operands[1].type != X86_OP_IMM:
+            continue
+        imm = ins.operands[1].imm
+        if imm == CONTEXT_HANDLE:  # p4 运行时上下文句柄，非串地址
+            continue
+        if pbase is not None and not (
+            pbase <= imm < (pend if pend is not None else imm + 1)
+        ):
+            continue
+        obj = None
+        via = None
+        if (imm - 8) in objset:
+            obj = imm - 8
+            via = "obj+8"
+        elif (imm - 4) in objset:
+            obj = imm - 4
+            via = "obj+4"
+        if obj is None:
+            continue
+        fs = enclosing(ins.address)
+        if fs is None:
+            continue
+        out.setdefault(fs, {}).setdefault(
+            obj, {"addr": obj, "text": smap.get(obj), "via": via, "ref": imm}
+        )
+
+    return {fs: [v for _k, v in sorted(d.items())] for fs, d in out.items()}
 
 
 # ------------------------------------------------------------------
@@ -588,15 +796,21 @@ def report_mirror(data, base=0):
 
     返回 ``dict``：``size`` / ``insn_count`` / ``coverage`` / ``func_count`` /
     ``avg_func_bytes`` / ``avg_func_insns`` / ``block_count`` / ``ret`` / ``int3`` /
-    ``call`` / ``direct_call`` / ``jmp`` / ``direct_jmp`` / ``unparsed_bytes``。
+    ``call`` / ``direct_call`` / ``call_resolved`` / ``call_resolve_rate`` /
+    ``jmp`` / ``direct_jmp`` / ``unparsed_bytes``。
+
+    其中 ``direct_call`` 只数 ``call rel32`` 立即数目标（本样本为 0）；
+    ``call_resolved`` 是经寄存器常量传播还原出目标的 ``call`` 数，
+    ``call_resolve_rate = call_resolved / call``。
     """
     data = _coerce_data(data)
     if not data:
         return {
             "size": 0, "insn_count": 0, "coverage": 0.0, "func_count": 0,
             "avg_func_bytes": 0.0, "avg_func_insns": 0.0, "block_count": 0,
-            "ret": 0, "int3": 0, "call": 0, "direct_call": 0, "jmp": 0,
-            "direct_jmp": 0, "unparsed_bytes": 0,
+            "ret": 0, "int3": 0, "call": 0, "direct_call": 0, "call_resolved": 0,
+            "call_resolve_rate": 0.0, "jmp": 0, "direct_jmp": 0,
+            "unparsed_bytes": 0,
         }
     insns = disasm(data, base=base)
     funcs = find_functions(data, base=base)
@@ -621,6 +835,13 @@ def report_mirror(data, base=0):
                 else:
                     direct_jmp += 1
 
+    # ---- call 目标解析率（轻量寄存器常量传播） ----
+    dt = _dataflow_targets(_decode_detailed(data, base))
+    call_total = _count_in_funcs("call")
+    call_resolved = sum(
+        1 for _a, (mnem, tgt) in dt.items() if mnem == "call" and tgt is not None
+    )
+
     total_func_bytes = sum(f["end"] - f["start"] for f in funcs)
     total_func_insns = 0
     block_count = 0
@@ -642,6 +863,8 @@ def report_mirror(data, base=0):
         "int3": _count_in_funcs("int3"),
         "call": _count_in_funcs("call"),
         "direct_call": direct_call,
+        "call_resolved": call_resolved,
+        "call_resolve_rate": (call_resolved / call_total) if call_total else 0.0,
         "jmp": _count_in_funcs("jmp"),
         "direct_jmp": direct_jmp,
         "unparsed_bytes": len(data) - covered,
@@ -652,7 +875,7 @@ def report_mirror(data, base=0):
 # 自检
 # ------------------------------------------------------------------
 def _selftest():
-    """6 项自检，返回进程退出码（0 全过 / 1 有失败）。"""
+    """9 项自检（6 项原有 + 3 项新增），返回进程退出码（0 全过 / 1 有失败）。"""
     results = []
 
     def rec(name, ok, detail=""):
@@ -843,6 +1066,93 @@ def _selftest():
             )
         except Exception as exc:  # noqa: BLE001
             rec("6 真实 4096B 代码页全链路", False, "EXC %r" % (exc,))
+
+    # ---- 7) 合成 movabs rax,0x1234; call rax → 必须解析出目标 0x1234 ----
+    # 48 b8 imm64 = movabs rax, imm64 ; ff d0 = call rax ; c3 = ret
+    def _movabs_call(tgt):
+        return bytes([0x48, 0xB8]) + int(tgt).to_bytes(8, "little")
+
+    b7 = _movabs_call(0x1234) + bytes([0xFF, 0xD0, 0xC3])
+    d7 = _decode_detailed(b7, 0x2000)
+    t7 = _dataflow_targets(d7)
+    call_addrs = [a for a, (m, t) in t7.items() if m == "call"]
+    tgt7 = t7[call_addrs[0]][1] if call_addrs else None
+    cg7 = call_graph([{"start": 0x2000, "end": 0x2000 + len(b7)}], disasm(b7, base=0x2000))
+    # clobber 校验：call 后再 call rax（未重装）应解析不出（rax 已按 ABI 作废）
+    b7b = _movabs_call(0x1234) + bytes([0xFF, 0xD0, 0xFF, 0xD0, 0xC3])
+    t7b = _dataflow_targets(_decode_detailed(b7b, 0x2000))
+    resolved7b = sum(1 for _a, (m, t) in t7b.items() if m == "call" and t is not None)
+    ok7 = (tgt7 == 0x1234) and (cg7.get(0x1234) == [0x2000]) and (resolved7b == 1)
+    rec(
+        "7 寄存器常量传播：movabs rax,0x1234; call rax → 目标 0x1234（call 后作废 rax）",
+        ok7,
+        "target=%s edges=%s clobber_resolved=%d/2"
+        % (hex(tgt7) if tgt7 is not None else None, cg7.get(0x1234), resolved7b),
+    )
+
+    # ---- 8) 真实 405KB 镜像：函数数取边界集合规模，预期 ~138（±10%） ----
+    ok8 = False
+    d8 = ""
+    if mdata is None:
+        d8 = "镜像缺失"
+    else:
+        mb = 0x225278A0000
+        mm = find_functions(mdata, base=mb)
+        mcount = len(mm)
+        m_ins = disasm(mdata, base=mb)
+        m_addrs = set(i["addr"] for i in m_ins)
+        ph = set()
+        for _name, pat in PROLOGUE_PATTERNS:
+            pos = 0
+            while True:
+                j = mdata.find(pat, pos)
+                if j < 0:
+                    break
+                a = mb + j
+                if a in m_addrs:
+                    ph.add(a)
+                pos = j + 1
+        lo, hi = 138 * 0.9, 138 * 1.1
+        ok8 = (lo <= mcount <= hi) and (len(ph) > mcount)
+        d8 = "funcs=%d（预期 ~138，容许 %.0f..%.0f） prologue_hits=%d（远大于函数数，仅作 evidence）" % (
+            mcount, lo, hi, len(ph),
+        )
+    rec("8 真实 405KB 镜像 函数数≈138（边界集合规模，prologue 仅加分）", ok8, d8)
+
+    # ---- 9) 串常量归属：movabs rax,<obj+8>/<obj+4> 归属到所在函数；上下文句柄特判 ----
+    ok9 = False
+    d9 = ""
+    obj8, obj4 = 0x5100, 0x5120
+    b9 = (
+        _movabs_call(obj8 + 8)            # movabs rax, obj+8
+        + _movabs_call(obj4 + 4)          # movabs rax, obj+4
+        + _movabs_call(CONTEXT_HANDLE)    # movabs rax, <上下文句柄>
+        + bytes([0xC3])                   # ret
+    )
+    f9 = [{"start": 0x3000, "end": 0x3000 + len(b9)}]
+    st9 = [{"addr": obj8, "text": "hello"}, {"addr": obj4, "text": "world"}]
+    attr9 = attribute_strings(b9, f9, (0x5000, 0x1000), st9)
+    got = attr9.get(0x3000, [])
+    via = {g["addr"]: g["via"] for g in got}
+    txs = {g["addr"]: g["text"] for g in got}
+    # 上下文句柄特判：即使 pool 覆盖 p4 且伪造一个 obj 恰好 +8 命中，也必须被跳过
+    attr_ctx = attribute_strings(
+        _movabs_call(CONTEXT_HANDLE) + bytes([0xC3]),
+        [{"start": 0x4000, "end": 0x4000 + 11}],
+        (0x2253304B000, 0x7DA000),
+        [{"addr": CONTEXT_HANDLE - 8, "text": "fake"}],
+    )
+    ok9 = (
+        via.get(obj8) == "obj+8"
+        and via.get(obj4) == "obj+4"
+        and txs.get(obj8) == "hello"
+        and txs.get(obj4) == "world"
+        and attr_ctx == {}
+    )
+    d9 = "hit=%d via=%s texts=%s ctx_skipped=%s" % (
+        len(got), via, list(txs.values()), attr_ctx == {},
+    )
+    rec("9 串常量归属：obj+8/obj+4 归属 + 上下文句柄 0x225332F2B60 特判", ok9, d9)
 
     passed = sum(results)
     total = len(results)
