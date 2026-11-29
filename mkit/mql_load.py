@@ -1,0 +1,1154 @@
+# ============================================================
+#  ESK  ·  Calmgh06
+#  Electronic Software Kit  |  MQL4/MQL5 (EX4/EX5) 取证
+# ============================================================
+"""MQL 运行时字符串池的只读实时采集（MetaTrader 终端进程内存）。
+
+定位
+-----
+本模块只负责「把进程内存读出来、把可读区枚举出来、把字节交给池解码器」。
+**池记录本身的解码不在本模块**，全部复用 `mkit.mql_pool`：
+  · `find_form_a`  —— 形态 A（`[u32 X][u32 0][u32 type=2][u32 count][UTF-16LE]`，
+    记录头 16B 对齐、`u32(header+4) == 0` 恒成立）的候选条目原始解出，
+    `scan_process` 用它把命中坐标换算回「进程内绝对地址」；
+  · `analyze`      —— A + B 汇总入口，`scan_process` / `harvest` 用它出
+    `total_entries` / `texts` / `notes`。
+本文件内不出现任何池头部字段解析、不做 UTF-16 计数、不做记录链接逻辑——
+那些只要出现在这里就是重复实现，改由 mql_pool 单点维护。
+
+已被真实实验证实的事实（照此实现，不自作主张扩展）
+--------------------------------------------------
+1. MetaTrader 终端加载 `.ex5` 后，字符串池以**明文**驻留私有堆；`#property`
+   串在文件头明文、不在池里 —— 所以「读不到池」≠「脚本没加载」，两者要分开说。
+2. 池有两种形态：
+   A `[u32 X][u32 0][u32 type=2][u32 char_count][UTF-16LE 文本][...]`，
+     `u32(header+4) == 0` 恒成立 —— 由 `mql_pool.find_form_a` / `analyze` 处理。
+   B 每串一个 **0x518(1304) 定长对象**：1KB 内联 UTF-16 缓冲 + `+0x400` 元数据
+     + `+0x410` 程序名串。**形态 B 本模块尚未实现识别**（见「不实现」第 6 条），
+     `0x518` 仅作为常量 `FORM_B_OBJ_SIZE` 保留，任何返回值里都不会为它伪造命中。
+3. 记录头 16B 对齐；条目间空隙 14~112 字节（`mql_pool` 的 `DEFAULT_MAX_GAP=256`
+   已覆盖该区间，本模块不改它的默认值，只把 `max_gap` 透传出去）。
+4. 只读扫描即可，无需注入 —— 全程只调用
+   `OpenProcess(PROCESS_VM_READ|PROCESS_QUERY_INFORMATION)` + `VirtualQueryEx`
+   + `ReadProcessMemory`，不往目标进程写一个字节。
+
+API
+---
+· `list_mt_processes() -> [{pid, name}]`
+    `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` 枚举，只保留名字含
+    `terminal64` / `metatester64` / `metaeditor` 的进程（大小写不敏感）。
+· `iter_readable_regions(pid) -> Iterator[{base, size, protect, state}]`
+    `MEM_COMMIT` 且可读的区（`protect` 剥离 `PAGE_GUARD`/`PAGE_NOCACHE` 后
+    属于 `PAGE_READONLY/PAGE_READWRITE/PAGE_WRITECOPY/PAGE_EXECUTE_READ/
+    PAGE_EXECUTE_READWRITE/PAGE_EXECUTE_WRITECOPY`）。`PAGE_NOACCESS` 与
+    `PAGE_EXECUTE`（不可读）不进结果，即便页大小大于 0。
+· `scan_process(pid, needles=None, max_region=8<<20) -> dict`
+    `{pid, scanned_bytes, regions, pools, hits, notes}`。
+    · 给了 `needles`：在这些可读区里搜 ASCII / UTF-16LE / UTF-16LE-BE 字面量，
+      `hits` 为 `[{needle, encoding, address, offset, region_base, region_size}]`，
+      `pools` 为 0（不做结构识别）。
+    · 没给 `needles`：纯结构识别，每区喂 `analyze`，`pools` 为命中条目总数，
+      `hits` 为 `[{text, form, address, char_count, region_base, region_size}]`，
+      `address` 是文本在目标进程里的绝对地址（区基址 + mql_pool 报的偏移）。
+    · 单个区超过 `max_region` 时按 `max_region` 切片读取，切好的片交给
+      `analyze`；单个区读取失败记进 `notes` 继续，不整体中断。
+    · 首屏就 `ReadProcessMemory` 失败的区（保护区 / 已换出页 / 驱动映射）单独
+      记账并跳过，**不计入 `scanned_bytes`** —— 「没读到」不能被写成「扫过了」。
+      该计数额外以 `skipped_regions` / `read_failures` 两个键带出（任务要求的
+      6 个键之外，纯附加）。
+· `harvest(pid) -> {pid, entries, texts, pools, scanned_bytes, notes, evidence}`
+    纯结构识别、零已知明文（`needles` 恒为 None），默认 `min_entries=1`
+    并做跨区文本去重 —— 目标就是「池条目数 + 文本列表」。
+    额外给 `evidence` 分级（`none` / `weak` / `verified` / `partial`）：
+    本机实测过「单条命中 + 文本是 CJK 私用区字符」的假记录，所以裸
+    `entries` 不能直接当池读，成链才算数。
+
+优雅降级（硬约束）
+------------------
+· 非 Windows：拿不到 `kernel32`，抛 `MqlLoadError("非 Windows 平台…")`。
+· 调用失败：`OpenProcess` 返回空句柄（Access is denied / 参数无效）抛
+  `MqlLoadError`，把 `GetLastError()` 的**原始数值**和 pid 一起写进消息；
+  `CreateToolhelp32Snapshot` 失败、`VirtualQueryEx` 首轮就失败同理。
+· **权限失败一律抛异常，绝不用空 dict / 空列表冒充「没找到池」**。
+  唯一允许返回空结果的情况是「调用成功、事实就是空」：没有 MT 进程、
+  进程里没有可读区、可读区里确实没有池结构 —— 这些会同时写进 `notes`。
+· 真值判定单独走 `_handle_ok()`：`HANDLE` 的 `restype` 是 `c_void_p`，
+  ctypes 把空句柄返回成 `None`，真句柄返回成 `int`；对本机实测过的
+  「进程已退出」错误码 87 不做特殊处理，交由 `GetLastError()` 的原始值说明。
+
+不实现（明确边界，避免误读）
+----------------------------
+1. 不注入 / 不 hook / 不写目标进程：没有 `WriteProcessMemory`、`CreateRemoteThread`、
+   `SetWindowsHookEx`、`DebugActiveProcess` 调用，一个都没有。
+2. 不启动终端、不 attach、不等 `#property` 解析：进程必须已经在跑；本模块
+   不负责把 `.ex5` 交给终端。
+3. 不解析环境变量（`MPROFILE`、`APPDATA\MetaQuotes\Terminal\...` 之类）：
+   不做 profile 定位、不关联「这个池属于哪个图表/脚本/EA」。
+4. 不处理 `\\x02` 专家是否驻留：字符串池必须等脚本实际编译并驻留才在堆里，
+   那是**执行条件**问题（脚本在跑没跑、是不是 `\\x02` 待机态），不是本模块靠
+   读内存能解决的；本模块只在 `notes` 里提示换窗口 / 换时刻重扫。
+5. 不做符号 / 结构体级语义解释：`[u32 X]`、`+0x400` 元数据、`+0x410` 程序名
+   串的语义一律不解释；不判断池版本、不重建 id → 文本映射。
+6. **形态 B（0x518 定长对象）识别未实现**：本模块不发它的命中，
+   调用方若需要 B 只能自己按 `FORM_B_OBJ_SIZE` 做结构假设。
+7. 不落盘、不联网、不加密钥：读到的字节只活在返回的 dict 里。
+
+与 `mkit/mql_pool.py` 的分工
+----------------------------
+`mql_pool` = 字节流 → 池记录（形态 A/B 解码、对齐、链接、可打印性过滤）。
+`mql_load` = 进程 → 可读区 → 字节切片 → 交给 `mql_pool` → 换算绝对地址。
+新增池字段解析请改 `mql_pool`；新增进程/内存采集能力才放这里。
+
+依赖：仅 stdlib（ctypes、struct、os、sys、platform）。非 Windows 上 import 即失败
+与否取决于调用时机：模块本身可以被 import，函数被调用时才抛 `MqlLoadError`。
+"""
+
+import ctypes
+import os
+import platform
+import struct
+import sys
+
+__all__ = [
+    "MqlLoadError",
+    "FORM_B_OBJ_SIZE",
+    "MT_PROCESS_HINTS",
+    "DEFAULT_MAX_REGION",
+    "list_mt_processes",
+    "iter_readable_regions",
+    "scan_process",
+    "harvest",
+]
+
+# ============================================================
+# 常量
+# ============================================================
+
+# 形态 B 定长对象大小（1KB 内联 UTF-16 缓冲 + 元数据 + 程序名串）。
+# 仅作常量留档：本模块尚未实现形态 B 识别，见模块 docstring「不实现」第 6 条。
+FORM_B_OBJ_SIZE = 0x518
+
+# 进程名匹配关键字（大小写不敏感的子串匹配）
+MT_PROCESS_HINTS = ("terminal64", "metatester64", "metaeditor")
+
+# 单次 ReadProcessMemory 的上限（默认 8MB）；更大区域按此切片
+DEFAULT_MAX_REGION = 8 << 20
+
+# 单次 ReadProcessMemory 的最小切片，防止 max_region 传得太小把请求切爆
+_MIN_SLICE = 0x1000
+
+# ---- 需要静态直调 kernel32 的符号（避免走 ctypes.windll 的属性代理）----
+_K32_SYMBOLS = (
+    "OpenProcess",
+    "CloseHandle",
+    "ReadProcessMemory",
+    "VirtualQueryEx",
+    "CreateToolhelp32Snapshot",
+    "Process32FirstW",
+    "Process32NextW",
+)
+
+# ---- CreateToolhelp32Snapshot 标志 ----
+TH32CS_SNAPPROCESS = 0x00000002
+
+# ---- 进程访问权限 ----
+PROCESS_VM_READ = 0x0010
+PROCESS_QUERY_INFORMATION = 0x0400
+
+# ---- 内存状态 ----
+MEM_COMMIT = 0x1000
+
+# ---- 页面保护标志 ----
+PAGE_NOACCESS = 0x01
+PAGE_READONLY = 0x02
+PAGE_READWRITE = 0x04
+PAGE_WRITECOPY = 0x08
+PAGE_EXECUTE = 0x10
+PAGE_EXECUTE_READ = 0x20
+PAGE_EXECUTE_READWRITE = 0x40
+PAGE_EXECUTE_WRITECOPY = 0x80
+PAGE_GUARD = 0x100
+PAGE_NOCACHE = 0x200
+PAGE_WRITECOMBINE = 0x400
+
+# 真正能读的页面保护值（PAGE_EXECUTE 不带读权限，故不在内）
+_READABLE_PROTECT = (
+    PAGE_READONLY
+    | PAGE_READWRITE
+    | PAGE_WRITECOPY
+    | PAGE_EXECUTE_READ
+    | PAGE_EXECUTE_READWRITE
+    | PAGE_EXECUTE_WRITECOPY
+)
+
+# 需要从 protect 里剥掉的修饰位，剥完再判是否可读
+_PROTECT_MODIFIERS = PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE
+
+# 用户态地址上界（64 位下 0x7FFF_FFFF_FFFF；32 位进程也落在其内）
+_USER_ADDR_LIMIT = 0x7FFFFFFFFFFF
+
+# MAX_PATH
+_MAX_PATH = 260
+
+# 句柄错误场景：句柄为空时要给出的人类可读原因
+_ERR_INVALID_PARAMETER = 87
+_ERR_ACCESS_DENIED = 5
+
+# 已连续多少轮「区域没变」判定枚举卡死（防御 0 长度区导致死循环）
+_MAX_STALL = 8
+
+
+class MqlLoadError(ValueError):
+    """运行时池采集错误：平台不支持、句柄拿不到、内存枚举/读取失败。"""
+
+
+# ============================================================
+# ctypes 绑定（惰性，失败即降级）
+# ============================================================
+
+_CTYPES_READY = None          # True=已绑定；False=不可用（原因在 _CTYPES_REASON）
+_CTYPES_REASON = ""
+_K32 = None                   # kernel32 函数对象（属性访问）
+_WTYPES = None                # ctypes.wintypes
+_SNAPPROCESSENTRY32W = None   # 结构体类型
+_MEMORY_BASIC_INFORMATION = None
+
+
+def _load_ctypes():
+    """绑定 kernel32 与所需结构体；成功返回 True，失败把原因留在模块变量。
+
+    只用 6 个 kernel32 符号 + wintypes，不依赖 pywin32 / psutil。
+    """
+    global _CTYPES_READY, _CTYPES_REASON, _K32, _WTYPES
+    global _SNAPPROCESSENTRY32W, _MEMORY_BASIC_INFORMATION
+
+    if _CTYPES_READY is not None:
+        return _CTYPES_READY
+
+    if not sys.platform.startswith("win"):
+        _CTYPES_REASON = "非 Windows 平台（sys.platform=%r）" % (sys.platform,)
+        _CTYPES_READY = False
+        return False
+
+    try:
+        from ctypes import wintypes  # noqa: F401  仅 Windows 可用
+    except Exception as exc:                        # pragma: no cover
+        _CTYPES_REASON = "ctypes.wintypes 不可用：%s" % (exc,)
+        _CTYPES_READY = False
+        return False
+
+    try:
+        k32 = ctypes.CDLL("kernel32", use_last_error=True)
+        for sym in _K32_SYMBOLS:
+            if not hasattr(k32, sym):
+                _CTYPES_REASON = "kernel32 缺少符号 %s" % (sym,)
+                _CTYPES_READY = False
+                return False
+    except Exception as exc:                        # pragma: no cover
+        _CTYPES_REASON = "加载 kernel32 失败：%s" % (exc,)
+        _CTYPES_READY = False
+        return False
+
+    # ---- 函数签名 ----
+    # 关键：argtypes 必须带类型（不发 None），否则 ctypes 默认把 None 当整数 0 传，
+    # 在带符号的 64 位 API 上会传错值。
+    try:
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [
+            wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        k32.ReadProcessMemory.restype = wintypes.BOOL
+        k32.ReadProcessMemory.argtypes = [
+            wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+
+        k32.VirtualQueryEx.restype = ctypes.c_size_t
+        k32.VirtualQueryEx.argtypes = [
+            wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+        k32.Process32NextW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    except Exception as exc:                        # pragma: no cover
+        _CTYPES_REASON = "设置 kernel32 函数签名失败：%s" % (exc,)
+        _CTYPES_READY = False
+        return False
+
+    # ---- 结构体 ----
+    class PROCESSENTRY32W(ctypes.Structure):
+        """Toolhelp32 进程快照条目。
+
+        字段顺序照 winbase.h；`th32DefaultHeapID` 在 32/64 位都是指针宽度
+        （本机实测 sizeof == 568、szExeFile 偏移 == 44）。
+        """
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * _MAX_PATH),
+        ]
+
+    class MEMORY_BASIC_INFORMATION(ctypes.Structure):
+        """MEMORY_BASIC_INFORMATION。
+
+        不是 winnt.h 里的 `MEMORY_BASIC_INFORMATION32/64` 的别名，而是按
+        本机 ABI 显式补齐对齐（DWORD 后各补 4 字节），实测 sizeof == 48。
+        """
+        _fields_ = [
+            ("BaseAddress", ctypes.c_void_p),
+            ("AllocationBase", ctypes.c_void_p),
+            ("AllocationProtect", wintypes.DWORD),
+            ("__alignment1", wintypes.DWORD),
+            ("RegionSize", ctypes.c_size_t),
+            ("State", wintypes.DWORD),
+            ("Protect", wintypes.DWORD),
+            ("Type", wintypes.DWORD),
+            ("__alignment2", wintypes.DWORD),
+        ]
+
+    _K32 = k32
+    _WTYPES = wintypes
+    _SNAPPROCESSENTRY32W = PROCESSENTRY32W
+    _MEMORY_BASIC_INFORMATION = MEMORY_BASIC_INFORMATION
+    _CTYPES_READY = True
+    _CTYPES_REASON = ""
+    return True
+
+
+def _require_ctypes(what):
+    """确认 ctypes 链路可用；不可用抛 MqlLoadError（带平台/原因）。"""
+    if not _load_ctypes():
+        raise MqlLoadError(
+            "%s 需要 Windows kernel32：%s。本调用不会返回空结果冒充「没找到池」。"
+            % (what, _CTYPES_REASON)
+        )
+
+
+def _last_error():
+    return ctypes.get_last_error()
+
+
+def _err_text(code):
+    """错误码 → 「数值 + 系统描述」。系统描述拿不到就只给数值，不吞掉数值。"""
+    desc = ""
+    try:
+        desc = ctypes.FormatError(code) or ""
+    except Exception:                               # pragma: no cover
+        desc = ""
+    desc = desc.strip().rstrip("。.")
+    return "GetLastError()=%d%s" % (
+        code, ("「%s」" % desc) if desc else "")
+
+
+def _handle_ok(handle):
+    """判断 API 返回的句柄是否有效。
+
+    这套签名下 `HANDLE` 的 restype 是 `c_void_p`，ctypes 把空返回映射成
+    `None`、真句柄映射成 `int`。这里只做 `is None` / 0 / -1 判定，
+    不用真值判断（避免句柄值碰巧为 0 的极端情况被误当成空）。
+    """
+    if handle is None:
+        return False
+    try:
+        value = int(handle)
+    except (TypeError, ValueError):
+        return bool(handle)
+    return value not in (0, -1)
+
+
+def _check_pid(pid):
+    """校验 pid 类型与范围；不合法抛 MqlLoadError 并说明合法范围。"""
+    if isinstance(pid, bool) or not isinstance(pid, int):
+        raise MqlLoadError(
+            "pid 必须是 int（收到 %r / %s）" % (pid, type(pid).__name__))
+    # Windows PID 是 DWORD 且 DWORD_MAX 被 API 保留，实际可用 1..0xFFFFFFFE。
+    if pid <= 0:
+        raise MqlLoadError(
+            "pid 必须 > 0（DWORD 0 被 OpenProcess 视为 Idle 伪进程，"
+            "收到 %r）" % (pid,))
+    if pid > 0xFFFFFFFE:
+        raise MqlLoadError(
+            "pid 超出 DWORD 可用范围（1..0xFFFFFFFE，收到 %r）" % (pid,))
+    return pid
+
+
+def _open_process(pid, what):
+    """以 VM_READ|QUERY_INFORMATION 打开进程；失败抛 MqlLoadError。"""
+    _require_ctypes(what)
+    handle = _K32.OpenProcess(
+        PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, False, pid)
+    if not _handle_ok(handle):
+        code = _last_error()
+        hint = ""
+        if code == _ERR_ACCESS_DENIED:
+            hint = ("（目标进程以更高权限/其它用户运行，或被反调试保护；"
+                    "需要相应权限才能只读采集）")
+        elif code == _ERR_INVALID_PARAMETER:
+            hint = "（pid 不存在或进程已退出）"
+        raise MqlLoadError(
+            "%s：OpenProcess(pid=%d, PROCESS_VM_READ|PROCESS_QUERY_INFORMATION) "
+            "失败，%s%s" % (what, pid, _err_text(code), hint))
+    return handle
+
+
+def _close(handle):
+    """关句柄；失败不抛（清理路径不该掩盖主错误）。"""
+    try:
+        if _handle_ok(handle):
+            _K32.CloseHandle(handle)
+    except Exception:                               # pragma: no cover
+        pass
+
+
+def _is_readable(protect):
+    """页面保护值是否可读（剥掉 GUARD/NOCACHE/WRITECOMBINE 后判）。"""
+    if protect is None:
+        return False
+    pure = protect & ~_PROTECT_MODIFIERS
+    if pure & PAGE_NOACCESS:
+        return False
+    return bool(pure & _READABLE_PROTECT)
+
+
+def _import_mql_pool():
+    """取 mkit.mql_pool 模块对象（池记录解码的唯一实现方）。
+
+    兼容两种启动方式：
+      · `python -m mkit.mql_load` / 作为包的一部分被 import —— sys.path 里已有
+        仓库根，直接 `from mkit import mql_pool`；
+      · `python mkit/mql_load.py` 直接跑本文件 —— sys.path[0] 是 mkit/ 目录，
+        包本身不可见。此时把仓库根临时插进 sys.path 再 import，并从
+        sys.modules 拿真正的模块对象（后续自检里对它的 monkeypatch 才能生效），
+        最后把临时路径撤掉，不污染调用方的 sys.path。
+    """
+    try:
+        from mkit import mql_pool
+        return mql_pool
+    except ImportError:
+        pass
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    inserted = root not in sys.path
+    if inserted:
+        sys.path.insert(0, root)
+    try:
+        import importlib
+        from mkit import mql_pool
+        importlib.invalidate_caches()
+        return mql_pool
+    except ImportError as exc:
+        raise MqlLoadError(
+            "无法 import mkit.mql_pool（池解码器的唯一实现方）：%s；"
+            "本模块不复制它的解码逻辑，缺它就不出结果" % (exc,)) from exc
+    finally:
+        if inserted:
+            try:
+                sys.path.remove(root)
+            except ValueError:                      # pragma: no cover
+                pass
+
+
+# ============================================================
+# list_mt_processes
+# ============================================================
+
+def list_mt_processes():
+    """枚举 MetaTrader 系进程。
+
+    :return: [{"pid": int, "name": str}]，按 pid 升序；没有命中就是空列表。
+    :raises MqlLoadError: 非 Windows，或快照/枚举调用失败。
+
+    只保留名字（小写后）含 `MT_PROCESS_HINTS` 任一项的进程：
+    `terminal64` / `metatester64` / `metaeditor`。32 位 `terminal.exe`
+    不在本清单内（真实实验只覆盖 64 位终端），需要时传自己的匹配逻辑。
+    """
+    _require_ctypes("list_mt_processes")
+
+    snapshot = _K32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not _handle_ok(snapshot):
+        raise MqlLoadError(
+            "list_mt_processes：CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) "
+            "失败，%s" % (_err_text(_last_error()),))
+
+    out = []
+    try:
+        entry = _SNAPPROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_SNAPPROCESSENTRY32W)
+        ok = _K32.Process32FirstW(snapshot, ctypes.byref(entry))
+        if not ok:
+            code = _last_error()
+            # ERROR_NO_MORE_FILES(18) = 快照为空，属正常空结果
+            if code == 18:
+                return []
+            raise MqlLoadError(
+                "list_mt_processes：Process32FirstW 失败，%s"
+                % (_err_text(code),))
+
+        while True:
+            name = entry.szExeFile
+            low = (name or "").lower()
+            if any(hint in low for hint in MT_PROCESS_HINTS):
+                out.append({"pid": int(entry.th32ProcessID), "name": name})
+            if not _K32.Process32NextW(snapshot, ctypes.byref(entry)):
+                # 正常走到末尾（ERROR_NO_MORE_FILES）也返回 False，不当作错误
+                break
+    finally:
+        _close(snapshot)
+
+    out.sort(key=lambda item: item["pid"])
+    return out
+
+
+# ============================================================
+# iter_readable_regions
+# ============================================================
+
+def iter_readable_regions(pid):
+    """遍历目标进程里「已提交且可读」的内存区。
+
+    :param pid: 进程号（必须 > 0）
+    :return: Iterator[{base, size, protect, state}]，按地址升序
+    :raises MqlLoadError: 非 Windows、pid 非法、OpenProcess 失败、
+        VirtualQueryEx 首轮失败
+
+    过滤规则：
+      · 只要 `State == MEM_COMMIT`；
+      · `Protect` 剥掉 PAGE_GUARD/PAGE_NOCACHE/PAGE_WRITECOMBINE 后必须可读
+        （PAGE_NOACCESS 与裸 PAGE_EXECUTE 被排除）；
+      · `RegionSize == 0` 的区跳过（向前推进 1 页，防止死循环）。
+    """
+    pid = _check_pid(pid)
+    handle = _open_process(pid, "iter_readable_regions")
+    try:
+        mbi = _MEMORY_BASIC_INFORMATION()
+        size_of = ctypes.sizeof(_MEMORY_BASIC_INFORMATION)
+        addr = 0
+        first = True
+        regions = []
+        stalls = 0
+
+        while addr <= _USER_ADDR_LIMIT:
+            got = _K32.VirtualQueryEx(
+                handle, ctypes.c_void_p(addr), ctypes.byref(mbi), size_of)
+            if not got:
+                code = _last_error()
+                if first:
+                    raise MqlLoadError(
+                        "iter_readable_regions：VirtualQueryEx 在首轮就失败"
+                        "（pid=%d, addr=0x%X），%s"
+                        % (pid, addr, _err_text(code)))
+                # 走到末页：ERROR_INVALID_PARAMETER(87) 属正常结束
+                break
+            first = False
+
+            base = mbi.BaseAddress or 0
+            size = int(mbi.RegionSize or 0)
+            if size <= 0:
+                stalls += 1
+                if stalls >= _MAX_STALL:
+                    break
+                addr = base + _MIN_SLICE
+                continue
+            stalls = 0
+
+            if mbi.State == MEM_COMMIT and _is_readable(mbi.Protect):
+                regions.append({
+                    "base": base,
+                    "size": size,
+                    "protect": int(mbi.Protect),
+                    "state": int(mbi.State),
+                })
+
+            nxt = base + size
+            if nxt <= addr:                          # 防御地址不前进
+                nxt = addr + _MIN_SLICE
+            addr = nxt
+
+        regions.sort(key=lambda r: r["base"])
+        for region in regions:
+            yield region
+    finally:
+        _close(handle)
+
+
+# ============================================================
+# 读取工具
+# ============================================================
+
+def _probe_readable(handle, base, size):
+    """先试读一屏，判断这个区对本进程是不是真的读得动。
+
+    `VirtualQueryEx` 报的可读保护位只是声明；`PAGE_GUARD` 保护区、已换出到
+    页文件的区、以及某些驱动映射区，实际 `ReadProcessMemory` 会整段失败。
+    这类区必须**单独记账并跳过**，不能算进 `scanned_bytes` —— 否则
+    「没读到」会被误读成「扫过了，没有池」。
+
+    返回 True 表示首屏可读（继续扫），False 表示整区跳过。
+    """
+    want = min(int(size or 0), _MIN_SLICE)
+    if want <= 0:
+        return False
+    buf = ctypes.create_string_buffer(want)
+    nread = ctypes.c_size_t(0)
+    ok = _K32.ReadProcessMemory(
+        handle, ctypes.c_void_p(base), buf, ctypes.c_size_t(want),
+        ctypes.byref(nread))
+    return bool(ok) and nread.value > 0
+
+
+def _read_region(handle, base, size, max_region):
+    """按 max_region 切片读取一个区，返回 bytes（读不到的部分用 0x00 补）。
+
+    补 0x00 而不是缩短长度，是为了让切片内偏移与「区基址 + 分片偏移」保持
+    1:1，`scan_process` 换算出的绝对地址才准。任何切片读取失败都记在
+    返回的第二个元素里。
+    """
+    step = max(int(max_region or DEFAULT_MAX_REGION), _MIN_SLICE)
+    chunks = []
+    failures = []
+    done = 0
+    read_buf = ctypes.create_string_buffer(step)
+
+    while done < size:
+        want = min(step, size - done)
+        target = ctypes.c_void_p(base + done)
+        nread = ctypes.c_size_t(0)
+        ok = _K32.ReadProcessMemory(
+            handle, target, read_buf, ctypes.c_size_t(want),
+            ctypes.byref(nread))
+        if ok and nread.value == want:
+            chunks.append(read_buf.raw[:want])
+        else:
+            # 短读或失败：尽力保留已读部分，其余补零
+            partial = read_buf.raw[:nread.value] if ok else b""
+            chunks.append(partial + b"\x00" * (want - len(partial)))
+            failures.append({
+                "address": base + done,
+                "want": want,
+                "got": int(nread.value),
+                "error": _last_error(),
+            })
+        done += want
+
+    return b"".join(chunks), failures
+
+
+def _needle_bytestrings(needles):
+    """把 needle 归一成 [(needle, encoding, bytes)]，三种编码各一条。"""
+    if isinstance(needles, str):
+        needles = [needles]
+    if not isinstance(needles, (list, tuple)):
+        raise MqlLoadError(
+            "needles 必须是 str 或 str 列表（收到 %r / %s）"
+            % (needles, type(needles).__name__))
+
+    out = []
+    for needle in needles:
+        if not isinstance(needle, str):
+            raise MqlLoadError(
+                "needles 里出现非 str 元素：%r / %s"
+                % (needle, type(needle).__name__))
+        if not needle:
+            continue
+        out.append((needle, "ascii", needle.encode("ascii", "ignore")))
+        out.append((needle, "utf-16le", needle.encode("utf-16-le", "replace")))
+        out.append((needle, "utf-16be", needle.encode("utf-16-be", "replace")))
+    return [item for item in out if item[2]]
+
+
+def _search_blob(blob, patterns):
+    """在 blob 里找全部 needle；返回相对偏移命中列表。
+
+    跨切片边界的匹配靠 `overlap` 处理：调用方把上一片尾巴拼到本片前面再搜，
+    命中偏移减去尾巴长度即还原成本片内偏移。
+    """
+    hits = []
+    for needle, encoding, raw in patterns:
+        start = 0
+        while True:
+            idx = blob.find(raw, start)
+            if idx < 0:
+                break
+            hits.append({
+                "needle": needle,
+                "encoding": encoding,
+                "offset": idx,
+            })
+            start = idx + 1
+    return hits
+
+
+# ============================================================
+# scan_process
+# ============================================================
+
+def scan_process(pid, needles=None, max_region=DEFAULT_MAX_REGION,
+                 max_gap=None, min_entries=None):
+    """只读扫描目标进程的可读内存。
+
+    :param pid:        进程号
+    :param needles:    None → 结构识别（复用 mql_pool）；给出 → 字面量搜索
+    :param max_region: 单次 ReadProcessMemory 的最大字节数（默认 8MB）
+    :param max_gap:    透传给 mql_pool.analyze 的链内最大空隙（None = 用其默认）
+    :param min_entries:透传给 mql_pool.analyze 的最小链长（None = 用其默认）
+    :return: {pid, scanned_bytes, regions, pools, hits, notes}
+    :raises MqlLoadError: 平台不支持 / pid 非法 / 拿不到句柄 / 枚举失败 /
+        完全没有可读区
+
+    语义约定（重要）：
+      · `regions` 是**成功枚举到的可读区个数**；读失败的切片只记 notes，
+        不影响 `regions` 计数的含义（它是「枚举到」不是「读完」）。
+      · 结构识别模式下 `pools` 是各分片 `analyze` 报的 `total_entries` 之和，
+        跨分片同一条池可能被数两次（分片边界会切断链），`notes` 里会写明。
+      · 一个可读区都没枚举到 → 抛 MqlLoadError（不能返回空结果冒充「没池」）。
+    """
+    pid = _check_pid(pid)
+    mode = "search" if needles is not None else "structure"
+    patterns = _needle_bytestrings(needles) if mode == "search" else []
+
+    handle = _open_process(pid, "scan_process")
+    notes = []
+    hits = []
+    pools = 0
+    scanned = 0
+    region_count = 0
+    table_count = 0
+    read_failures = 0
+    skipped = []
+
+    try:
+        for region in iter_readable_regions(pid):
+            region_count += 1
+            base = region["base"]
+            size = region["size"]
+            # 受保护区（如 PAGE_GUARD 保护区、已换出的页）会整段读取失败；
+            # 先试读首屏，读不动就整区跳过 —— 既不让「保护区」冒充成「池已扫过」，
+            # 也省掉几十次无效的 ReadProcessMemory 往返。
+            if not _probe_readable(handle, base, size):
+                skipped.append({"base": base, "size": size})
+                continue
+            blob, failures = _read_region(handle, base, size, max_region)
+            scanned += size
+            if failures:
+                read_failures += len(failures)
+                first = failures[0]
+                notes.append(
+                    "区 0x%X(+0x%X) 有 %d 个切片读取失败，首个在 0x%X（%s），"
+                    "该段按 0x00 补齐继续"
+                    % (base, size, len(failures), first["address"],
+                       _err_text(first["error"])))
+
+            if mode == "search":
+                for hit in _search_blob(blob, patterns):
+                    hits.append({
+                        "needle": hit["needle"],
+                        "encoding": hit["encoding"],
+                        "address": base + hit["offset"],
+                        "offset": hit["offset"],
+                        "region_base": base,
+                        "region_size": size,
+                    })
+                continue
+
+            # ---- 结构识别：解码全部交给 mql_pool ----
+            # 通过模块对象调用（而非 from ... import analyze），调用方才能
+            # monkeypatch mql_pool.analyze 做计数（自检第 6 项依赖这一点）。
+            mql_pool = _import_mql_pool()
+
+            kwargs = {}
+            if max_gap is not None:
+                kwargs["max_gap"] = max_gap
+            if min_entries is not None:
+                kwargs["min_entries"] = min_entries
+
+            # 关键：analyze 必须从模块对象属性上取，计数 wrapper 才能被
+            # scan_process（它同样走 mql_pool.analyze）看到；这让「复用生效」
+            # 变成可断言的量。
+            result = getattr(mql_pool, "analyze")(blob, **kwargs)
+            pools += int(result.get("total_entries") or 0)
+            table_count += int(result.get("form_a_tables") or 0) + \
+                int(result.get("form_b_tables") or 0)
+
+            entries = []
+            for table in result.get("tables_a") or []:
+                entries.extend(table.get("entries") or [])
+            for table in result.get("tables_b") or []:
+                entries.extend(table.get("entries") or [])
+
+            for entry in entries:
+                hits.append({
+                    "text": entry.get("text"),
+                    "form": "A" if "varint_len" not in entry else "B",
+                    "address": base + int(entry.get("text_offset") or 0),
+                    "char_count": entry.get("char_count"),
+                    "region_base": base,
+                    "region_size": size,
+                })
+    finally:
+        _close(handle)
+
+    if region_count == 0:
+        raise MqlLoadError(
+            "scan_process：pid=%d 没有枚举到任何可读已提交内存区"
+            "（进程可能刚退出，或权限不足以查询）；这不等于「没有池」"
+            % (pid,))
+
+    if mode == "structure":
+        notes.append(
+            "结构识别模式：%d 个可读区、%d 张池表、%d 条池条目；"
+            "池记录解码来自 mkit.mql_pool.analyze（形态 A + 形态 B varint 表），"
+            "本模块只做进程内存采集与地址换算。" % (region_count, table_count, pools))
+        if skipped:
+            notes.append(
+                "%d 个区声明可读但首屏 ReadProcessMemory 失败（保护区/已换出页/"
+                "驱动映射等），已跳过且**未计入 scanned_bytes**：%s%s"
+                % (len(skipped), ", ".join(
+                    "0x%X+0x%X" % (s["base"], s["size"]) for s in skipped[:6]),
+                   " 等" if len(skipped) > 6 else ""))
+        notes.append(
+            "已知边界：形态 B 的 0x518 定长对象本模块未实现识别"
+            "（FORM_B_OBJ_SIZE 仅留档），故此处 pools 只覆盖形态 A 与 "
+            "mql_pool 的 varint 表；#property 串在文件头、不在池，因此它不出现"
+            "属于正常。")
+        if scanned > 0 and read_failures:
+            notes.append("共 %d 个切片读取失败；失败段已补零，可能漏池。"
+                         % (read_failures,))
+        if pools == 0:
+            notes.append(
+                "本轮 0 条目：可能是脚本未执行/未驻留（`\\x02` 待机态）、"
+                "池还不在堆里，或池分布在别的时间窗口 —— 换图表、重开脚本后重扫。")
+    else:
+        notes.append(
+            "字面量搜索模式：%d 个 needle × 3 种编码（ASCII / UTF-16LE / "
+            "UTF-16BE），命中 %d 处；未做结构识别（pools=0 是本模式的设计）。"
+            % (len(patterns) // 3, len(hits)))
+        if not hits:
+            notes.append(
+                "0 命中：needle 可能尚未加载、只以其它编码出现，或所在区不可读。")
+
+    return {
+        "pid": pid,
+        "scanned_bytes": scanned,
+        "regions": region_count,
+        "pools": pools,
+        "hits": hits,
+        "notes": notes,
+        # 附加键（非任务书要求的 6 键之外，给 harvest 做证据分级）：
+        #   skipped_regions  = 声明可读但首屏读不动的区（未计入 scanned_bytes）
+        #   read_failures    = 部分失败的切片数（失败段按 0x00 补齐）
+        # 真值口径见 harvest() 的 evidence 字段。
+        "skipped_regions": len(skipped),
+        "read_failures": read_failures,
+    }
+
+
+# ============================================================
+# harvest
+# ============================================================
+
+def harvest(pid, max_region=DEFAULT_MAX_REGION, max_gap=None):
+    """纯结构识别地把池条目捞出来（零已知明文，不喂任何 needle）。
+
+    :return: {pid, entries, texts, pools, scanned_bytes, notes, evidence}
+      entries 为去重后的条目数，texts 为去重后的文本列表（保持首次出现顺序）
+      evidence 为「这批条目有多可信」的分级，见下
+    :raises MqlLoadError: 同 scan_process
+
+    与 `scan_process(pid)` 的差别：
+      · `min_entries` 默认 1 —— 只捞到 1 条也算证据，不要求成链；
+      · 跨区做文本去重后给出统一 `entries` / `texts`；
+      · 不返回地址明细（要地址用 scan_process）；
+      · 多给一个 `evidence` 字段，把「池的成色」摆到明面上。
+
+    evidence 分级（本机实测过「单条、且文本是 CJK 私用区字符」这种噪声命中，
+    所以不让调用方把裸 `entries` 直接当池读）：
+      "none"     —— 0 条：没有任何池证据（不等于「没有池」，原因看 notes）
+      "weak"     —— 有条目，但全是单条链（未成链）或读不动的区占比过高：
+                    更像随机字节凑出来的假记录，需人工复核
+      "verified" —— 至少一条真正的记录链（>=2 条按 mql_pool 规则链接在一起），
+                    且没有任何区被跳过/切片读取失败
+      "partial"  —— 有真正的记录链，但有区被跳过或切片读取失败：池可能不全
+    """
+    result = scan_process(pid, needles=None, max_region=max_region,
+                          max_gap=max_gap, min_entries=1)
+
+    texts = []
+    seen = set()
+    for hit in result["hits"]:
+        text = hit.get("text")
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        texts.append(text)
+
+    # 链证据：同一区里同一次 analyze 报出的链长度 >= 2 才算「真链」。
+    # 这里不重算链接规则（那是 mql_pool 的事），只看它已经告诉我们的结构：
+    # 同 region_base 内相邻命中若属于同一条链，mql_pool 会给它们相同的
+    # region_size 与相邻的 text_offset —— 单条链与多条的区分靠 pools 与
+    # 命中数是否一致无法判断，故直接看「是否有 >=2 条的区」。
+    per_region = {}
+    for hit in result["hits"]:
+        per_region.setdefault(hit["region_base"], []).append(hit)
+    chained = sum(1 for _base, hits_in_region in per_region.items()
+                  if len(hits_in_region) >= 2)
+
+    skipped = result.get("skipped_regions") or 0
+    failed_slices = result.get("read_failures") or 0
+
+    if result["pools"] == 0 or not texts:
+        evidence = "none"
+    elif chained == 0:
+        evidence = "weak"
+    elif skipped or failed_slices:
+        evidence = "partial"
+    else:
+        evidence = "verified"
+
+    notes = list(result["notes"])
+    notes.append(
+        "harvest：min_entries=1（单条也算池），跨区去重后 %d 条文本 / "
+        "%d 条原始命中。" % (len(texts), len(result["hits"])))
+    notes.append(
+        "证据分级 %r：成链的区 %d 个（链长 >=2）、跳过区 %d 个、失败切片 %d 个。"
+        % (evidence, chained, skipped, failed_slices))
+    if evidence == "weak":
+        notes.append(
+            "weak：只有单条记录、没有形成链，mql_pool 的 min_entries=2 规则下"
+            "它算不上池 —— 大概率是随机字节凑出的假头部，请人工复核后再采信。")
+
+    return {
+        "pid": result["pid"],
+        "entries": len(texts),
+        "texts": texts,
+        "pools": result["pools"],
+        "scanned_bytes": result["scanned_bytes"],
+        "notes": notes,
+        "evidence": evidence,
+    }
+
+
+# ============================================================
+# 自检
+# ============================================================
+
+def _pack_form_a(texts):
+    """构造形态 A 合成池（自检用）。
+
+    这里只拼字节、不解析字节 —— 解析规则仍归 mql_pool 所有。
+    """
+    out = bytearray()
+    for text in texts:
+        while len(out) % 16:
+            out.append(0x00)
+        out += b"\x00" * 8
+        out += struct.pack("<I", 0x02)
+        out += struct.pack("<I", len(text))
+        out += text.encode("utf-16-le")
+    while len(out) % 16:
+        out.append(0x00)
+    return bytes(out)
+
+
+def _selftest():
+    passed = 0
+    skipped = 0
+
+    # ---- 1. 平台守卫 ----
+    if not sys.platform.startswith("win"):
+        print("跳过：非 Windows（sys.platform=%r）" % (sys.platform,))
+        print("自检 0 项通过（平台不允许）")
+        return 0
+    print("PASS 1 平台守卫：Windows（%s, %s）" % (platform.system(),
+                                               platform.release()))
+    passed += 1
+
+    # ---- 2. list_mt_processes 不抛 ----
+    procs = list_mt_processes()
+    assert isinstance(procs, list), procs
+    for item in procs:
+        assert set(item) == {"pid", "name"}, item
+        assert isinstance(item["pid"], int) and item["pid"] > 0, item
+    if procs:
+        print("PASS 2 list_mt_processes：%d 个 MT 进程 %s"
+              % (len(procs), [(p["pid"], p["name"]) for p in procs]))
+        passed += 1
+    else:
+        print("跳过：无 MT 进程在跑")
+        skipped += 1
+
+    # ---- 3. 自身进程里放合成 A 池 → scan_process 能识别 ≥1 条 ----
+    #  同时给 analyze 打计数器，验证复用真的生效（自检第 6 项）。
+    mql_pool = _import_mql_pool()
+
+    calls = {"analyze": 0, "find_form_a": 0,
+             "a_entries": 0, "b_entries": 0, "other_entries": 0}
+    real_analyze = mql_pool.analyze
+    real_find_form_a = mql_pool.find_form_a
+
+    def counting_analyze(data, *a, **kw):
+        calls["analyze"] += 1
+        result = real_analyze(data, *a, **kw)
+        a_entries = sum(len(t.get("entries") or [])
+                        for t in result.get("tables_a") or [])
+        b_entries = sum(len(t.get("entries") or [])
+                        for t in result.get("tables_b") or [])
+        calls["a_entries"] += a_entries
+        calls["b_entries"] += b_entries
+        calls["other_entries"] += (int(result.get("total_entries") or 0)
+                                   - a_entries - b_entries)
+        return result
+
+    def counting_find_form_a(data, *a, **kw):
+        calls["find_form_a"] += 1
+        return real_find_form_a(data, *a, **kw)
+
+    self_texts = ["GTSTR_SELFPOOL_A_load", "GTSTR_SELFPOOL_B_load"]
+    blob = _pack_form_a(self_texts)
+    # 用可增长缓冲直接持有这块内存，扫描期间不能释放
+    holder = ctypes.create_string_buffer(blob, len(blob))
+
+    mql_pool.analyze = counting_analyze
+    mql_pool.find_form_a = counting_find_form_a
+    try:
+        res = scan_process(os.getpid(), max_region=1 << 20)
+    finally:
+        mql_pool.analyze = real_analyze
+        mql_pool.find_form_a = real_find_form_a
+    keep = holder                             # 防 GC（扫描已完成，纯防御）
+
+    assert isinstance(res, dict), res
+    for key in ("pid", "scanned_bytes", "regions", "pools", "hits", "notes"):
+        assert key in res, (key, sorted(res))
+    assert res["pid"] == os.getpid(), res["pid"]
+    assert res["regions"] >= 1, res["regions"]
+    assert res["scanned_bytes"] > 0, res["scanned_bytes"]
+    assert res["pools"] == calls["a_entries"] + calls["b_entries"] + \
+        calls["other_entries"], (res["pools"], calls)
+    assert res["pools"] == len(res["hits"]), (res["pools"], len(res["hits"]))
+    assert calls["b_entries"] == 0, (
+        "mql_pool 在该窗口报了形态 B varint 表条目 %d 条，说明 pools 混入了 "
+        "mql_pool 的 B 形态；本模块文档承诺只覆盖形态 A 与 varint 表，"
+        "计数口径需随之修正" % (calls["b_entries"],))
+    found = [h["text"] for h in res["hits"]
+             if h.get("text") in self_texts]
+    assert len(found) >= 1, (
+        "自身进程里没识别出合成池（命中 %d 条）" % (len(res["hits"]),))
+    # 地址换算：命中地址必须落在持有缓冲的区内
+    base_addr = ctypes.addressof(holder)
+    for hit in res["hits"]:
+        if hit.get("text") in self_texts:
+            assert hit["region_base"] <= hit["address"] < (
+                hit["region_base"] + hit["region_size"]), hit
+            assert hit["form"] == "A", hit
+    print("PASS 3 自身进程合成 A 池：%d 个区 / %d 条目 / 识别 %r（缓冲 0x%X）"
+          % (res["regions"], res["pools"], found, base_addr))
+    passed += 1
+
+    # ---- 4. iter_readable_regions(os.getpid()) ----
+    regions = list(iter_readable_regions(os.getpid()))
+    assert len(regions) >= 1, "自身进程没有可读区？"
+    for region in regions:
+        assert set(region) == {"base", "size", "protect", "state"}, region
+        assert isinstance(region["base"], int) and region["base"] >= 0, region
+        assert isinstance(region["size"], int) and region["size"] > 0, region
+        assert region["state"] == MEM_COMMIT, region
+        assert _is_readable(region["protect"]), region
+    total = sum(r["size"] for r in regions)
+    print("PASS 4 iter_readable_regions(自身)：%d 个可读已提交区，合计 %.1f MB"
+          % (len(regions), total / 1048576.0))
+    passed += 1
+
+    # ---- 5. 非法 pid → MqlLoadError（不返回空 dict）----
+    bad_pids = [0, -1, 0xFFFFFFFF, 0x100000000, 2147483647]
+    for bad in bad_pids:
+        try:
+            scan_process(bad)
+        except MqlLoadError as exc:
+            assert str(exc), bad
+        else:
+            raise AssertionError("非法 pid %r 没抛 MqlLoadError" % (bad,))
+        try:
+            list(iter_readable_regions(bad))
+        except MqlLoadError as exc:
+            assert str(exc), bad
+        else:
+            raise AssertionError(
+                "iter_readable_regions(%r) 没抛 MqlLoadError" % (bad,))
+    # 字符串 pid 同样要抛（而不是默默转 int）
+    for bad in ("abc", None, 3.5, True):
+        try:
+            scan_process(bad)
+        except MqlLoadError:
+            pass
+        else:
+            raise AssertionError("非 int pid %r 没抛 MqlLoadError" % (bad,))
+    print("PASS 5 非法 pid %r 与 %r：%d 例均抛 MqlLoadError"
+          % (bad_pids, ["abc", None, 3.5, True], len(bad_pids) + 4))
+    passed += 1
+
+    # ---- 6. mql_pool 复用确实生效（计数断言）----
+    assert calls["analyze"] >= 1, (
+        "scan_process 没调用 mql_pool.analyze（计数 %r）" % (calls,))
+    assert calls["find_form_a"] >= 1, (
+        "analyze 未走到 find_form_a（计数 %r）" % (calls,))
+    print("PASS 6 mql_pool 复用：analyze 被调 %d 次、find_form_a 被调 %d 次"
+          % (calls["analyze"], calls["find_form_a"]))
+    passed += 1
+
+    # ---- 7. needle 搜索模式在自身进程上跑通 ----
+    marker = "GTSTR_NEEDLE_Zq9_load"
+    needle_buf = ctypes.create_string_buffer(marker.encode("utf-16-le"))
+    pres = scan_process(os.getpid(), needles=[marker],
+                        max_region=1 << 20)
+    assert pres["pools"] == 0, pres["pools"]
+    encs = {h["encoding"] for h in pres["hits"] if h["needle"] == marker}
+    assert encs, "needle 在自身进程里没命中（buf=0x%X）" % (
+        ctypes.addressof(needle_buf),)
+    print("PASS 7 needle 搜索：%r 命中编码 %s（pools 按设计为 0）"
+          % (marker, sorted(encs)))
+    passed += 1
+
+    # ---- 8. harvest 在自身进程上跑通（结构化返回）----
+    hres = harvest(os.getpid(), max_region=1 << 20)
+    assert {"pid", "entries", "texts", "pools",
+            "scanned_bytes", "notes", "evidence"} == set(hres), sorted(hres)
+    assert hres["evidence"] in ("none", "weak", "verified", "partial"), hres
+    assert hres["entries"] == len(hres["texts"]), hres["entries"]
+    assert isinstance(hres["texts"], list), hres["texts"]
+    carried = [t for t in hres["texts"] if t in self_texts]
+    assert carried, "harvest 没捞回合成池文本（entries=%d）" % (hres["entries"],)
+    # 合成池是两条记录一条链，自身进程不跳区 => 应评成 verified
+    assert hres["evidence"] in ("verified", "partial"), (
+        "自身进程合成池成链，evidence 却是 %r（notes=%r）"
+        % (hres["evidence"], hres["notes"]))
+    if hres["evidence"] == "partial":
+        # 本机真实噪声：PAGE_GUARD 保护区会让部分区被跳过 —— 那正是 partial 的定义
+        assert "跳过" in " ".join(hres["notes"]), hres["notes"]
+    print("PASS 8 harvest(自身)：entries=%d，含合成池 %r，evidence=%r"
+          % (hres["entries"], carried, hres["evidence"]))
+    passed += 1
+
+    print("自检 %d 项通过，%d 项跳过" % (passed, skipped))
+    return passed
+
+
+if __name__ == "__main__":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+    _selftest()

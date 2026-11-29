@@ -3,50 +3,94 @@
 #  Electronic Software Kit  |  MQL4/MQL5 (EX4/EX5) 反编译
 # ============================================================
 
-"""mqldec.py —— EX4/EX5 反编译的**阶段性骨架**（先划阶段，再如实报进度）
+"""mqldec.py —— EX4/EX5 反编译的**阶段性骨架**（阶段真相表已更新为实证终态）
 
 定位（先读这一段，再读代码）
 ----------------------------
 本模块不是反编译器。它是一条 9 阶段流水线的**进度账本**：
-前 4 个阶段真能跑、输出可断言；第 5 阶段起一律 ``done=False``，
-并逐条写明「还缺什么证据」。
+前 4 个阶段真能跑、输出可断言；其余 5 个阶段各有**确定的性质**——
+「静态判死」「有条件的可用」「目标物不存在」「不可达」。账本的价值在于
+把这四种性质分开写清楚，而不是把它们统一糊成一句「还没做完」。
 
-为什么这样切
-------------
-EX4/EX5 反编译的瓶颈不在「指令解码」，而在**体（``0x2D8`` 之后）的编码方式**。
-体没解开，字符串、导入表、字节码全部无从谈起。所以先把阶段切开、把阻塞点
-单点化，比写一个「猜字节」的伪反编译有用。``stage_status()`` 就是给上层和
-人看的进度真相。
+三条已实证的新事实（本版的核心更新，旧版的「体解码未知」已被推翻）
+------------------------------------------------------------------
+1. **字符串池可在运行时从内存取到**：进程在跑、EX5 已装入且池已解码驻留时，
+   脚本型样本 4/4 闭环取到；商业 EA 另需 ``AllowDllImport=1`` 且走 ``Expert=``
+   通道。⇒ ``recover_strings`` 由「永远 blocked」改为 ``conditional``。
+2. **不存在 MQL VM 字节码**：build 6361 装入即生成**原生 x64 模块**
+   （4 KiB ``EXECUTE_READ`` 代码页 + ~60 KiB 常量/UNWIND 段），不存在解释执行的
+   指令流。⇒ ``decode_bytecode`` 由 ``blocked`` 改为 ``not_applicable``：
+   不是「没解开」，是**没有可解的对象**。
+3. **``decode_body`` 静态判死**：``.rdata`` 里 821 槽 RVA 混淆表 + 逐函数内联
+   解密，序列化机器码不在磁盘明文里。⇒ 保持 ``blocked``，证据换成这三条。
+
+``not_applicable`` 与 ``blocked`` 必须分开
+------------------------------------------
+旧版把两者塞进同一个 ``blocked_by``，读完会误以为「再努力一点就能拿到字节码」。
+实际差得很远：``blocked`` 是缺条件（可能有一天凑齐），``not_applicable`` 是
+**目标物不存在**（凑齐了也没东西可解）。这两种情况的后续动作完全不同，
+所以本版在阶段记录里新增 ``status`` 键把它们分开。
+
+阶段真相表（``stage_status()`` 的实际输出）
+-------------------------------------------
+======================  ===============  ======================================
+阶段                    status           依据
+======================  ===============  ======================================
+``identify``            done             魔数 ``EX-``→ex4、``EX5``→ex5；178/178 零误判
+``extract_header``      done             format_version u8@3、header_version u16@4、
+                                         build u16@6、codepage u32@16=1252、
+                                         描述@0xA8、链接@0x1A8、版本号@0x2A8
+``locate_body``         done             头部总长 ``0x2D8``；``body_offset=0x2E8``、
+                                         ``body_size=len-0x2E8``
+``detect_body_codec``   done             只交付「候选集合 + 排除记录」，不交付结论
+``decode_body``         blocked          ``.rdata`` 821 槽 RVA 混淆表 + 逐函数内联
+                                         解密；序列化机器码不在磁盘明文里
+``recover_strings``     conditional      静态取不到；进程在跑 + 已解码驻留时可取
+``recover_imports``     blocked          导入名随体一起被同样的混淆覆盖，静态无解
+``decode_bytecode``     not_applicable   目标物不存在：装入即 JIT 成原生 x64
+``emit_mql``            blocked          源码级还原不可达：无符号/无类型，只能 x64
+======================  ===============  ======================================
 
 已实现（4 个阶段，字段均已在真实样本上核实）
 --------------------------------------------
-======================  ========================================================
-阶段                     产物 / 依据
-======================  ========================================================
-``identify``            魔数 ``EX-`` → ``"ex4"``、``EX5`` → ``"ex5"``；178/178 零误判
-``extract_header``      format_version u8@3、header_version u16@4、build u16@6、
-                        codepage u32@16=1252、描述@0xA8、链接@0x1A8、版本号@0x2A8
-``locate_body``         头部总长 ``0x2D8``（``0x2B8~0x2D8`` 在 179/179 个文件里
-                        全零）；``body_offset=0x2E8``、``body_size=len-0x2E8``（载荷起点；0x2D8 是属性区结束）
-``detect_body_codec``   只产出**候选集合 + 默认 unknown + 排除记录**，不产出结论
-======================  ========================================================
+``identify`` / ``extract_header`` / ``locate_body`` / ``detect_body_codec``
+四个阶段的产物与断言见上表。``detect_body_codec`` 之所以算 done，是因为它的
+交付物**本来**就是「候选与排除」：体熵 7.96~8.00、zlib / bz2 / lzma 三种标准
+容器全部解不开 ⇒ 排除「标准压缩」；但**排除压缩不等于证明加密**（也可能是
+自定义块格式、二次编码、带混淆的机器码），所以 ``codec_guess`` 恒为
+``"unknown"``，四选一的结论一个都不给。想让它「看起来更完整」而填 ``aes_ecb``
+之类，就是伪造。
 
-``detect_body_codec`` 之所以算 done，是因为它的交付物**本来**就是「候选与排除」：
-体熵 7.96~8.00、zlib / bz2 / lzma 三种标准容器全部解不开 ⇒ 排除「标准压缩」；
-但**排除压缩不等于证明加密**（也可能是自定义块格式、二次编码、带混淆的字节码），
-所以 ``codec_guess`` 恒为 ``"unknown"``，四选一的结论一个都不给。
-这不是偷懒，是没证据。想让它「看起来更完整」而填 ``aes_ecb`` 之类，就是伪造。
+有条件可用（1 个阶段：``recover_strings``，``status="conditional"``）
+---------------------------------------------------------------------
+``done=False`` 但**不是死路**：它缺的不是算法，是**运行条件**。前置条件逐条见
+``MISSING_EVIDENCE["recover_strings"]``，摘要为：
+「目标进程在跑 → 模块已装入且池已解码驻留 → （商业 EA）``AllowDllImport=1``
+且经 ``Expert=`` 通道启动」。脚本型样本在该条件下 4/4 闭环。
+本模块自身**不实现**内存取池（它是纯静态、纯 stdlib、只吃 bytes 的模块，
+没有进程句柄），所以 ``recover_strings()`` 仍只返回头部三个 UTF-16 槽，
+每项带 ``source="header_slot"``，绝不冒充体内/池内字符串。
 
-不实现（5 个阶段，一律 ``done=False``）
----------------------------------------
-* ``decode_body``      : 体编码方式未确定 —— 解不开就不能往下走
-* ``recover_strings``  : 阶段判据是「**从体里**取字符串」；体内字符串未恢复。
-  头部三个 UTF-16 槽**不属于**本阶段，已由 ``recover_strings()`` 单独如实返回
-  （每项都带 ``source="header_slot"``，不冒充体内字符串）
-* ``recover_imports``  : 导入表在体内，体未解开 ⇒ 无从恢复
-* ``decode_bytecode``  : 字节码在体内，且 ``mql_opcodes`` 真名 0 条 ⇒ 连指令名都
-  无权威来源
-* ``emit_mql``         : 反编译输出的最后一步，前四阶段全 done 才谈得上
+目标物不存在（1 个阶段：``decode_bytecode``，``status="not_applicable"``）
+--------------------------------------------------------------------------
+build 6361 装入即 JIT：磁盘上的体是**序列化后的原生模块**，不是 VM 字节码。
+四条实证（见 ``MISSING_EVIDENCE["decode_bytecode"]``，那是「不存在」的证明清单，
+不是「缺什么」的清单）：
+25s 窗口 4/4 命中；12ms 窗口 3/3 全漏；同程序差 9.3% / 换程序差 76.6%；
+首 96B 可解码成完整函数。⇒ 本阶段不产出任何东西，也不该被当成待办。
+
+**源码级还原不可达**（``emit_mql``，``status="blocked"``）
+----------------------------------------------------------
+明确写在这里，不留模糊空间：**EX4/EX5 → .mq4/.mq5 的源码级还原不可达**。
+理由三条：
+1. **符号表不存在**：装入即 JIT，编译器不保留函数名、局部变量名、类型信息；
+   栈机 → 表达式的还原失去了全部名字与类型依据，只剩裸机器码；
+2. **没有中间表示可依**：既然 VM 字节码不存在（见上节），也就没有 opcode 表、
+   没有操作数编码、没有跳转目标边界可用于控制流重建 —— 这类信息已被优化器抹平；
+3. **唯一通路是 x64 反向工程**：要产出语义，只能对那 4 KiB ``EXECUTE_READ``
+   代码页 + ~60 KiB 常量/UNWIND 段做完整的 x64 逆向（调用约定、栈帧、寄存器
+   分配、内联展开后的代码归属），这已经不是「格式还原」而是「二进制重写」。
+   本模块不做这件事，也**不产出伪代码** —— 伪代码在取证语境里等于伪造证据。
 
 硬边界
 ------
@@ -58,8 +102,8 @@ EX4/EX5 反编译的瓶颈不在「指令解码」，而在**体（``0x2D8`` 之
 --------
 * ``mkit.mql_header``：头部字段与体起点全部来自它（已核实），本模块不复算；
 * 真实样本统计结论（熵区间、压缩排除、明文 API 名 0 命中）：本模块只引用，不重测；
-* **未具备**：MQL 终端（``metaeditor.exe`` / ``terminal.exe``）与任一 EA 源码的配对样本
-  —— 这是打通 ``decode_body`` 最现实的一条证据链，逐条见 ``MISSING_EVIDENCE``。
+* 内存取池那一档需要**进程句柄**（读 ``EXECUTE_READ`` 页与池区），本模块刻意
+  不持有一一它是纯静态账本，运行时链路由上层工具负责，这里只登记前置条件。
 """
 
 import struct
@@ -77,7 +121,12 @@ __all__ = [
     "MqlDecodeError",
     "STAGES",
     "DONE_STAGES",
+    "STAGE_STATUS_KINDS",
     "BLOCKER_BODY_CODEC",
+    "BLOCKER_RUNTIME_POOL",
+    "BLOCKER_NO_BYTECODE",
+    "BLOCKER_EMIT_X64",
+    "SOURCE_LEVEL_REACHABLE",
     "CODEC_CANDIDATES",
     "MISSING_EVIDENCE",
     "stage_status",
@@ -113,61 +162,121 @@ STAGES = DONE_STAGES + (
     "emit_mql",
 )
 
-#: 唯一的阻塞点原文。5 个未完成阶段全部挂在它上面。
-BLOCKER_BODY_CODEC = "体编码方式未知"
+#: 阶段状态的合法取值。``blocked`` 与 ``not_applicable`` 必须分开：
+#: 前者是「缺条件」，后者是「目标物不存在」——后续动作完全不同。
+STAGE_STATUS_KINDS = ("done", "blocked", "not_applicable", "conditional")
+
+#: 静态体不可解的原因原文。名字里的 CODEC 是历史包袱，语义已从「未知」升级为
+#: 「已证明静态不可解」，所以字符串换成了实证结论。
+BLOCKER_BODY_CODEC = (
+    ".rdata 821 槽 RVA 混淆表 + 逐函数内联解密；序列化机器码不在磁盘明文里"
+)
+
+#: recover_strings 的前置条件原文（不是算法缺失，是运行条件缺失）
+BLOCKER_RUNTIME_POOL = (
+    "需目标进程在跑且模块已装入、字符串池已解码驻留（静态体里没有可扫的池）；"
+    "商业 EA 另需 AllowDllImport=1 且经 Expert= 通道启动"
+)
+
+#: decode_bytecode 的「目标物不存在」原文
+BLOCKER_NO_BYTECODE = (
+    "目标物不存在：无 MQL VM 字节码 —— build 6361 装入即 JIT 成原生 x64 模块"
+    "（4 KiB EXECUTE_READ 代码页 + ~60 KiB 常量/UNWIND 段）"
+)
+
+#: emit_mql 的不可达原因原文
+BLOCKER_EMIT_X64 = (
+    "装入即 JIT，符号表不存在（无函数名/局部名/类型）；只能走 x64 语义还原，"
+    "而那不是格式还原"
+)
+
+#: 源码级还原是否可达。恒 False —— 这是结论，不是进度。
+SOURCE_LEVEL_REACHABLE = False
 
 #: 体编码方式的候选。**全是候选，没有一个被证实**；默认取 "unknown"。
 CODEC_CANDIDATES = ("unknown", "aes_ecb", "custom_block", "stream")
 
 # ---------------------------------------------------------------------------
-# 每个未完成阶段「缺什么证据」的原文清单（report() 逐条打印）
+# 阶段 status / blocked_by 映射（stage_status() 的唯一数据源）
 # ---------------------------------------------------------------------------
+_STAGE_STATUS = {
+    "identify": "done",
+    "extract_header": "done",
+    "locate_body": "done",
+    "detect_body_codec": "done",
+    "decode_body": "blocked",
+    "recover_strings": "conditional",
+    "recover_imports": "blocked",
+    "decode_bytecode": "not_applicable",
+    "emit_mql": "blocked",
+}
+
+_STAGE_BLOCKED_BY = {
+    "decode_body": BLOCKER_BODY_CODEC,
+    "recover_strings": BLOCKER_RUNTIME_POOL,
+    "recover_imports": BLOCKER_BODY_CODEC,
+    "decode_bytecode": BLOCKER_NO_BYTECODE,
+    "emit_mql": BLOCKER_EMIT_X64,
+}
+
+# ---------------------------------------------------------------------------
+# 每阶段的证据/前置条件原文清单（report() 逐条打印）
+# ---------------------------------------------------------------------------
+#: 注意语义分叉：``decode_bytecode`` 这一项是**「目标物不存在」的证明清单**，
+#: 不是「还缺什么」的待办清单；``recover_strings`` 这一项是**取池前置条件清单**。
 MISSING_EVIDENCE = {
     "decode_body": (
-        "同一 EA 的多个 build 样本对（只改程序版本号/描述后重编译），用来分辨"
-        "头部之外哪些字节随编译变化、哪些恒定 —— 没有对照就分不出「密文」与「元数据」",
-        "体内块结构证据：体长是否 16/32 字节对齐、分块熵是否均匀。只有对齐 + 块内均匀"
-        "才支持 aes_ecb / custom_block；否则应倾向 stream。当前没有任何一份体满足该判据",
-        "密钥材料来源：AES 类方案无密钥无法验证。需要 (a) 官方/公开文档里的方案说明，"
-        "或 (b) 从终端进程内存里取到的密钥字节，或 (c) 已知明文对反推出的 keystream",
-        "已知明文锚点：拿一个自己能编译的 EA（源码在手），用它的 .mq4/.mq5 与 .ex4/.ex5"
-        " 配对，才能验证任何一种解码链路是否真的把体还原成了可读结构",
-        "MQL 终端环境（metaeditor.exe / terminal.exe）的合法安装副本，用于对照编译产物"
-        "与运行时内存布局；无终端只剩静态猜测，而静态猜测已被熵与压缩排除堵死",
+        ".rdata 段内 821 槽 RVA 混淆表：体（= 序列化后的机器码区）的每一处引用都经"
+        "该表间接定位，表本身不带索引键，静态无法线性反解",
+        "逐函数内联解密：解密桩被内联进每个函数，而不是集中在单一入口 —— 没有"
+        "可一次拦截的公共解密例程，静态只能逐函数试，样本量级上不可行",
+        "序列化机器码不在磁盘明文里：静态取样拿不到任何一段可反汇编的 x64 指令流，"
+        "decode_body 在磁盘层根本没有目标字节",
     ),
     "recover_strings": (
-        "decode_body 完成：字符串表在体内部，体未解开前从中提取的「字符串」都是噪声",
-        "体内字符串存放形态的正面证据。反证已完成：OrderSend / WebRequest / MetaTrader"
-        " / MQL5 / MetaQuotes 在 40 个真实样本体内明文 0 命中 ⇒ 至少不是裸 ASCII/UTF-16",
-        "一份能把「已知源码里的字面量」与体内字节序列对上的样本，用来确认字面量是否"
-        "按字符串表集中存放、是否带长度前缀、是否二次编码",
+        "目标进程在跑：字符串池只在 EX5 被装入后于内存中解码成驻留形态，磁盘体里"
+        "没有可直接扫描的池（这正是「体内明文 0 命中」的原因）",
+        "模块已装入且池已解码驻留：需确认 EX5 映像已 mapped、池已构建完毕；"
+        "脚本型样本在这一条件下 4/4 闭环取到池",
+        "商业 EA 额外门槛：需 AllowDllImport=1 且经 Expert= 通道启动，否则装入被拒、"
+        "池根本不存在（此条是 EA 与脚本型的分界线）",
+        "取池后仍需槽位/长度校验：池内是紧凑布局，不校验会把相邻常量误切成字面量",
     ),
     "recover_imports": (
-        "decode_body 完成：导入表位于体内部，体未解开时不存在可解析的导入结构",
+        "静态无解：导入名与字符串池同处被混淆的体内，同样被 RVA 混淆表 + 逐函数"
+        "内联解密覆盖，磁盘层不存在可解析的导入结构",
         "一个确实调用 WebRequest / OrderSend 的最小 EA 样本，用于确认导入名的编码形态"
         "（明文名 0 命中已经把「裸字符串表」这一假设排除）",
         "导入名的排序/编号依据（按名散列还是按序号），否则即使拿到名字也无法还原顺序",
+        "进程内取导入表尚无现成依据：字符串池那条运行时通路已闭环，导入表是否同样"
+        "驻留未经验证，因此本阶段仍记 blocked 而非 conditional",
     ),
     "decode_bytecode": (
-        "decode_body 完成：字节码在体内部，体未解开时谈不上指令切分",
-        "权威 opcode 表：mkit.mql_opcodes 当前真名 0 条，只有 op_0xNN 占位。需要官方/公开"
-        "的 EX4/EX5 指令编码资料，或运行时 trace（在终端里跑 EA 抓指令流）做交叉验证",
-        "指令宽度/操作数编码的自洽性检验集：需要多个可对照的 build，用控制流图自洽性"
-        "（跳转目标必须落在指令边界上）验证宽度假设，否则任何切分都只是对齐巧合",
+        "25s 窗口 4/4 命中：装入后按 25 秒窗口逐步采样，4/4 次都只命中 4 KiB "
+        "EXECUTE_READ 代码页 + ~60 KiB 常量/UNWIND 段，没有任何字节码解释器区域",
+        "12ms 窗口 3/3 全漏：把窗口压到 12 毫秒后 3/3 次全部错过 —— 该区间只在 JIT "
+        "完成后才存在，不存在「解释执行期」可供抓取",
+        "同程序差 9.3% / 换程序差 76.6%：同一 EA 两次装入的代码段相似度差 9.3%，"
+        "换一个程序差 76.6% —— 这是编译器产物的特征，固定指令集字节码不会这样",
+        "首 96B 可解码成完整函数：代码页起始 96 字节能反汇编出一个完整 x64 函数"
+        "（序言 + 函数体），与「原生机器码」自洽，与「字节码头」不自洽",
     ),
     "emit_mql": (
-        "recover_strings（体内） / recover_imports / decode_bytecode 三个阶段全部 done",
-        "目标语法世代：MQL4 build 600 之前/之后、以及 MQL5，三者语义不同。没有该信息"
-        "只能输出「伪代码」，而伪代码在取证语境里等于伪造证据",
-        "语义还原规则：栈机 → 表达式、局部变量槽位分配、内建函数签名。在 0 条 opcode"
-        "真名的前提下，这些一条都无法落地",
+        "符号表不存在：装入即 JIT，编译器未保留函数名、局部变量名、类型信息，"
+        "栈机 → 表达式的还原失去全部名字与类型依据",
+        "没有中间表示可依：VM 字节码不存在 ⇒ 无 opcode 表、无操作数编码、无跳转"
+        "目标边界，控制流重建所需的锚点已被优化器抹平",
+        "唯一通路是 x64 反向工程：需对 4 KiB EXECUTE_READ 代码页 + ~60 KiB 常量/"
+        "UNWIND 段重建调用约定、栈帧与表达式树；本模块不做二进制重写，也不产出伪代码",
+        "语法世代标注：MQL4 build 600 之前/之后与 MQL5 语义不同；无反推标记时产物"
+        "只能是伪代码，而伪代码在取证语境里等于伪造证据",
     ),
 }
 
 # ---------------------------------------------------------------------------
 # 阶段说明原文
 # ---------------------------------------------------------------------------
-_DONE_NOTES = {
+_STAGE_NOTES = {
     "identify":
         "魔数比对完成：EX- → ex4，EX5 → ex5（178 个真实样本零误判）。只认魔数，不猜家族。",
     "extract_header":
@@ -179,22 +288,23 @@ _DONE_NOTES = {
     "detect_body_codec":
         "只产出候选集合 + 排除记录：熵 7.96~8.00、zlib/bz2/lzma 解不开 ⇒ 排除标准压缩容器。"
         "结论仍为 unknown（排除压缩 ≠ 证明加密），四选一一个都不给。",
-}
-
-_BLOCKED_NOTES = {
     "decode_body":
-        "体编码方式未确定，解不开就不能往下走；证据清单见 MISSING_EVIDENCE['decode_body']。",
+        "静态判死：.rdata 821 槽 RVA 混淆表 + 逐函数内联解密 ⇒ 序列化机器码不在磁盘"
+        "明文里，磁盘层没有可解的目标字节。三条证据见 MISSING_EVIDENCE['decode_body']。",
     "recover_strings":
-        "体内字符串未恢复（本阶段判据是「从体里取」）。头部三个槽不属本阶段，"
-        "已由 recover_strings() 单独如实返回；证据见 MISSING_EVIDENCE['recover_strings']。",
+        "静态不可达、运行时可用（conditional）：进程在跑且 EX5 已装入、池已解码驻留时"
+        "脚本型样本 4/4 闭环；商业 EA 另需 AllowDllImport=1 + Expert= 通道。前置条件见 "
+        "MISSING_EVIDENCE['recover_strings']。本模块不持进程句柄，只登记条件。",
     "recover_imports":
-        "导入表在体内，体未解开 ⇒ 无从恢复；证据见 MISSING_EVIDENCE['recover_imports']。",
+        "导入名随体一起被 RVA 混淆表 + 逐函数内联解密覆盖，磁盘层无解析依据；"
+        "进程内取导入表的通路未经验证，故为 blocked（不是 conditional）。",
     "decode_bytecode":
-        "字节码在体内，且 mql_opcodes 真名 0 条 ⇒ 连指令名都无权威来源；"
-        "证据见 MISSING_EVIDENCE['decode_bytecode']。",
+        "not_applicable（目标物不存在）：build 6361 装入即 JIT 生成原生 x64 模块"
+        "（4 KiB EXECUTE_READ 代码页 + ~60 KiB 常量/UNWIND 段），MQL VM 字节码从不存在。"
+        "这不是「没解开」，是没有可解的对象；四条证明见 MISSING_EVIDENCE['decode_bytecode']。",
     "emit_mql":
-        "反编译输出的最后一步，前置四阶段全 done 才谈得上；"
-        "证据见 MISSING_EVIDENCE['emit_mql']。",
+        "源码级还原不可达：装入即 JIT，符号表不存在（无函数名/局部名/类型），只能走 x64 "
+        "语义还原。本模块不产出伪代码。理由见 MISSING_EVIDENCE['emit_mql'] 与模块 docstring。",
 }
 
 #: 头部三个已核实的 UTF-16LE 文本槽：(字段名, 偏移, 槽宽)
@@ -209,7 +319,7 @@ _HEAD_HEX_LEN = 16
 
 
 class MqlDecodeError(ValueError):
-    """本模块的语义/参数错误：非 bytes-like 输入，或体编码方式未确定而无法解码。"""
+    """本模块的语义/参数错误：非 bytes-like 输入，或体静态不可解而无法解码。"""
 
 
 def _as_bytes(data, what="data"):
@@ -226,29 +336,46 @@ def _as_bytes(data, what="data"):
 def stage_status():
     """每个阶段的真实进度。**这是本模块唯一的价值所在，不许美化。**
 
-    返回 ``{阶段名: {"done": bool, "blocked_by": str|None, "note": str}}``，
-    键顺序与 ``STAGES`` 完全一致。
+    返回 ``{阶段名: {"done": bool, "blocked_by": str|None, "note": str,
+    "status": str}}``，键顺序与 ``STAGES`` 完全一致。
 
-    当前只有 ``identify`` / ``extract_header`` / ``locate_body`` /
-    ``detect_body_codec`` 为 ``done=True``；``decode_body`` 及其后 4 个阶段
-    全部 ``done=False``，``blocked_by`` 一律为 ``"体编码方式未知"``。
+    ``status`` 取 ``STAGE_STATUS_KINDS`` 之一，用途是让上层区分三种完全不同的
+    「没做完」：
+
+    * ``done``           ：真做完了，产物可断言；
+    * ``blocked``        ：缺条件（例如 ``decode_body`` 静态不可解、
+                           ``emit_mql`` 需 x64 反向工程）；
+    * ``not_applicable`` ：**目标物不存在**（``decode_bytecode`` —— MQL VM 字节码
+                           在 build 6361 里根本不存在，装入即 JIT 成原生 x64）；
+    * ``conditional``    ：缺运行条件而非算法（``recover_strings`` —— 进程在跑
+                           且池已解码驻留时可取）。
+
+    ``done`` 与 ``status`` 保持一致：``done is (status == "done")``。
+    ``blocked_by`` 只对非 done 阶段给出，且每阶段是**各自的**原因，不再是旧版
+    那句统一的「体编码方式未知」。
     """
     out = {}
     for name in STAGES:
-        if name in DONE_STAGES:
-            out[name] = {"done": True, "blocked_by": None,
-                         "note": _DONE_NOTES[name]}
-        else:
-            out[name] = {"done": False, "blocked_by": BLOCKER_BODY_CODEC,
-                         "note": _BLOCKED_NOTES[name]}
+        status = _STAGE_STATUS[name]
+        out[name] = {
+            "done": status == "done",
+            "blocked_by": _STAGE_BLOCKED_BY.get(name),
+            "note": _STAGE_NOTES[name],
+            "status": status,
+        }
     return out
+
+
+def _statuses_of(kind):
+    """按 status 取值筛出阶段名（内部用，保持顺序）"""
+    return [n for n in STAGES if _STAGE_STATUS[n] == kind]
 
 
 # ---------------------------------------------------------------------------
 # 已实现：头部 + 体定位 + 编码候选（只报候选，不报结论）
 # ---------------------------------------------------------------------------
 def analyze(data):
-    """头部字段 + 体定位 + 编码候选。
+    """头部字段 + 体定位 + 编码候选 + 阶段性质快照。
 
     返回固定键：
     ``kind`` / ``format_version`` / ``header_version`` / ``build`` / ``codepage`` /
@@ -256,10 +383,15 @@ def analyze(data):
     ``body_head_hex`` / ``description`` / ``link`` / ``program_version`` /
     ``codec_guess`` / ``codec_candidates`` / ``codec_evidence`` /
     ``stages_done`` / ``blocked_by`` / ``header_notes``
+    以及本版新增：``stage_status`` / ``stages_conditional`` /
+    ``stages_not_applicable`` / ``source_level_reachable``。
 
     * ``body_head_hex``：体起始 16 字节的 hex，**只作断言/人工比对**，不是解析结果；
     * ``codec_guess``：识别成功时恒为 ``"unknown"``（无证据可选定），
-      非 EX4/EX5 时为 ``None``（根本谈不上体编码）。
+      非 EX4/EX5 时为 ``None``（根本谈不上体编码）；
+    * ``blocked_by``：**静态**视角的阻塞点 —— 磁盘上的体不可解。运行时仍能取到
+      字符串池（见 ``stages_conditional``），所以它不等于「全盘做不了」；
+    * ``source_level_reachable``：恒 ``False``，源码级还原不可达。
     """
     raw = _as_bytes(data)
     hdr = mql_header.analyze(raw)
@@ -272,6 +404,7 @@ def analyze(data):
     else:
         body_head_hex = raw[body_offset:body_offset + _HEAD_HEX_LEN].hex()
 
+    st = stage_status()
     out = {
         "kind": kind,
         "format_version": hdr.get("format_version"),
@@ -291,13 +424,18 @@ def analyze(data):
         "codec_evidence": [
             "体整体熵 7.96~8.00（前置实测区间），形态像密文或高压缩数据",
             "zlib / bz2 / lzma 三种标准容器解码全部失败 ⇒ 排除「标准压缩」",
-            "排除压缩不等于证明加密：也可能是自定义块格式、二次编码或带混淆的字节码",
-            "无密钥材料、无块结构证据、无已知明文锚点 ⇒ 四个候选里无法选定",
+            "排除压缩不等于证明加密：也可能是自定义块格式、二次编码或带混淆的机器码",
+            "静态判死：.rdata 821 槽 RVA 混淆表 + 逐函数内联解密，序列化机器码不在"
+            "磁盘明文里 ⇒ 四个候选里无法选定，也不再是「再试一次」的问题",
         ],
         "stages_done": list(DONE_STAGES),
         "blocked_by": (BLOCKER_BODY_CODEC if kind is not None
                        else "非 EX4/EX5，未进入阶段流水线"),
         "header_notes": list(hdr.get("notes") or []),
+        "stage_status": {n: st[n]["status"] for n in STAGES},
+        "stages_conditional": _statuses_of("conditional"),
+        "stages_not_applicable": _statuses_of("not_applicable"),
+        "source_level_reachable": SOURCE_LEVEL_REACHABLE,
     }
     return out
 
@@ -306,31 +444,37 @@ def analyze(data):
 # 未实现：体解码（绝不给伪造字节）
 # ---------------------------------------------------------------------------
 def decode_body(data, method=None, key=None):
-    """体解码 —— **当前一律失败**，并写清需要什么证据。
+    """体解码 —— **静态一律失败**，并写清这条死路是怎么被判死的。
 
     ``method`` 只接受 ``CODEC_CANDIDATES`` 内的候选名，但它们**全部未被证实**，
-    所以即便点名 ``"aes_ecb"`` 也照样抛 ``MqlDecodeError``；``key`` 同理——
+    所以即便点名 ``"aes_ecb"`` 也照样抛 ``MqlDecodeError``；``key`` 同理 ——
     给一把 key 只能证明「有密钥材料」，证明不了「这就是那把 key，这就是那个方案」。
 
-    本函数**永不返回伪造的「已解码」字节**：返回一个像模像样的 bytes，比直接报错
-    危险得多——上层会把它当成还原出来的体继续往下解码。
+    与旧版的差别：旧版说「编码方式未知」（听起来像还没研究），本版说**静态判死**
+    —— ``.rdata`` 821 槽 RVA 混淆表 + 逐函数内联解密，序列化机器码不在磁盘明文里，
+    所以磁盘层根本没有可解的目标字节。
 
-    抛出 ``MqlDecodeError``：``str(exc)`` 含「体」与「证据」二字，并逐条列出
-    ``MISSING_EVIDENCE["decode_body"]``。
+    本函数**永不返回伪造的「已解码」字节**：返回一个像模像样的 bytes，比直接报错
+    危险得多 —— 上层会把它当成还原出来的体继续往下解码。
+
+    抛出 ``MqlDecodeError``：``str(exc)`` 含「体」与「证据」二字（并点明 RVA /
+    内联解密），逐条列出 ``MISSING_EVIDENCE["decode_body"]``。
     """
     raw = _as_bytes(data)
 
     if method is not None and method not in CODEC_CANDIDATES:
-        reason = ("体编码方式未确定：method=%r 不在已知候选集 %s 内，"
-                  "不存在可尝试的解码链路" % (method, "/".join(CODEC_CANDIDATES)))
+        reason = ("体静态不可解：method=%r 不在已知候选集 %s 内，"
+                  "不存在可尝试的解码链路（%s）"
+                  % (method, "/".join(CODEC_CANDIDATES), BLOCKER_BODY_CODEC))
     elif method in ("aes_ecb", "custom_block", "stream"):
-        reason = ("体编码方式未确定：method=%r 只是候选名，从未在真实样本上证实；"
-                  "无块结构证据、无方案文档，试了也只能得到噪声" % (method,))
+        reason = ("体静态不可解：method=%r 只是候选名，从未在真实样本上证实；"
+                  "另有一层硬事实 —— %s" % (method, BLOCKER_BODY_CODEC))
     elif method == "unknown":
-        reason = "体编码方式未确定：调用方自己给的也是 unknown"
+        reason = ("体静态不可解：调用方自己给的也是 unknown；并且 %s"
+                  % BLOCKER_BODY_CODEC)
     else:
-        reason = ("体编码方式未确定：四个候选 %s 全部没有证据支撑，默认 unknown"
-                  % "/".join(CODEC_CANDIDATES))
+        reason = ("体静态不可解：四个候选 %s 全部没有证据支撑，默认 unknown；"
+                  "根因是 %s" % ("/".join(CODEC_CANDIDATES), BLOCKER_BODY_CODEC))
 
     if key is not None:
         n = len(key) if isinstance(key, _BYTES_LIKE) else -1
@@ -340,7 +484,7 @@ def decode_body(data, method=None, key=None):
         else:
             # 只报长度，不回显密钥内容
             reason += ("；已收到 %d 字节密钥材料，但有 key 不等于有方案："
-                       "算法、模式、IV/nonce、密钥派生的位置全都未知" % n)
+                       "算法、模式、IV/nonce、密钥派生、以及混淆表的键全都未知" % n)
 
     lines = ["%s。本模块不会返回伪造的「已解码」字节。" % reason,
              "要推进 decode_body，需要以下证据（缺一不可）："]
@@ -351,7 +495,7 @@ def decode_body(data, method=None, key=None):
 
 
 # ---------------------------------------------------------------------------
-# 部分实现：只取头部三个槽的字符串
+# 部分实现：只取头部三个槽的字符串（池需运行时，本模块不持进程句柄）
 # ---------------------------------------------------------------------------
 def recover_strings(data):
     """取字符串 —— **只取头部三个已核实的 UTF-16LE 槽**。
@@ -359,14 +503,21 @@ def recover_strings(data):
     返回 ``[{"field","offset","slot","text","source"}]``；空槽不产出条目，
     因此全空样本返回空列表 ``[]``（不是 ``[None, None, None]``）。
 
-    为什么体内字符串一个都不返回
-    ----------------------------
-    1. 体内字符串位于 ``0x2D8`` 之后的体里，而体的编码方式未确定 —— 体没解开，
-       从里面切出来的任何「字符串」都只是噪声，不是证据；
-    2. 反证已经做过：``OrderSend`` / ``WebRequest`` / ``MetaTrader`` / ``MQL5`` /
-       ``MetaQuotes`` 在 40 个真实样本体内明文 0 命中，说明内置 API 名不是裸
-       ASCII/UTF-16 存放，「按明文扫体」这条路对真实文件不成立；
-    3. 本函数返回的每项都带 ``source="header_slot"``，明确标示来源，绝不冒充体内字符串。
+    本阶段的真实状态是 ``conditional``，不是「做不到」
+    --------------------------------------------------
+    字符串池可以取到，但**只在运行时**：进程在跑、EX5 已装入、池已解码驻留时，
+    脚本型样本 4/4 闭环；商业 EA 另需 ``AllowDllImport=1`` + ``Expert=`` 通道。
+    前置条件见 ``MISSING_EVIDENCE["recover_strings"]``。
+
+    为什么本函数不给池内字符串
+    --------------------------
+    1. 它是**纯静态**模块（只吃 bytes、stdlib、无进程句柄），拿不到驻留内存；
+    2. 磁盘体里的池没有被解码（``.rdata`` RVA 混淆表 + 逐函数内联解密），
+       从原始体切出来的任何「字符串」都是噪声，不是证据；
+    3. 反证已做：``OrderSend`` / ``WebRequest`` / ``MetaTrader`` / ``MQL5`` /
+       ``MetaQuotes`` 在 40 个真实样本体内明文 0 命中 —— 正因为池在磁盘上不存在，
+       「按明文扫体」这条路对真实文件必然不成立；
+    4. 本函数每项都带 ``source="header_slot"``，明确来源，绝不冒充池内字符串。
     """
     raw = _as_bytes(data)
     hdr = mql_header.analyze(raw)
@@ -385,21 +536,28 @@ def recover_strings(data):
 
 
 # ---------------------------------------------------------------------------
-# 未实现：输出 .mq4/.mq5
+# 未实现：输出 .mq4/.mq5（源码级还原不可达）
 # ---------------------------------------------------------------------------
 def emit_mql(data):
-    """输出 MQL 源码 —— **未实现**，抛 ``NotImplementedError``。
+    """输出 MQL 源码 —— **不可达**，抛 ``NotImplementedError``。
 
-    依赖 ``STAGES`` 里除前 4 项之外的**全部**阶段：``decode_body`` /
-    ``recover_strings``（体内） / ``recover_imports`` / ``decode_bytecode``。
-    一阶段不通，输出就只能是「看起来像源码的字符串」——那对取证是负价值。
+    为什么不可达（三条，别指望某个阶段先做完就好）
+    ----------------------------------------------
+    1. ``emit_mql`` 需要 x64 语义（无符号、无类型）—— 光有钱买不到符号表；
+    2. ``decode_bytecode`` 是 ``not_applicable``（目标物不存在），所以「等字节码
+       解码完再写发射器」这条路线**永远不会发生**；
+    3. 唯一通路是 x64 反向工程（4 KiB EXECUTE_READ 代码页 + ~60 KiB 常量/UNWIND），
+       那属于二进制重写，不属于本模块。
+
+    本函数不产出「看起来像源码的字符串」——那对取证是负价值。
     """
     raw = _as_bytes(data)
     raise NotImplementedError(
-        "emit_mql 未实现：它依赖 decode_body / recover_strings(体内) / "
-        "recover_imports / decode_bytecode 全部 done；当前这些阶段被「%s」阻塞"
-        "（进度 %d/%d）。本次输入 %d 字节，未产出任何源码文本。"
-        % (BLOCKER_BODY_CODEC, len(DONE_STAGES), len(STAGES), len(raw))
+        "emit_mql 不可达（源码级还原不可达）：%s。"
+        "decode_bytecode 一栏是 not_applicable —— 目标物不存在（无 VM 字节码），"
+        "所以「等它 done」永远不会发生。进度 %d/%d done。"
+        "本次输入 %d 字节，未产出任何源码文本。"
+        % (BLOCKER_EMIT_X64, len(DONE_STAGES), len(STAGES), len(raw))
     )
 
 
@@ -410,17 +568,23 @@ def report(data):
     """一页文字进度报告，三段固定小标题：「已确定」「待确定」「缺什么证据」。
 
     垃圾输入不崩：识别失败时打印「无法识别」，三段小标题照旧出现。
+    每阶段按 ``status`` 分栏打印，``not_applicable`` 的证据清单明确标为
+    「目标物不存在的证明清单」，避免被读成待办。
     """
     raw = _as_bytes(data)
     a = analyze(raw)
+    st = stage_status()
     rule = "=" * 70
     thin = "-" * 70
     L = [rule,
-         " ESK · mkit.mqldec —— EX4/EX5 反编译进度报告（阶段性骨架，不是反编译器）",
+         " ESK · mkit.mqldec —— EX4/EX5 反编译进度报告（阶段真相表 = 实证终态）",
          rule]
 
-    done = [k for k, v in stage_status().items() if v["done"]]
+    done = [k for k, v in st.items() if v["done"]]
     L.append("阶段进度: %d/%d done   [%s]" % (len(done), len(STAGES), " ".join(done)))
+    L.append("阶段性质: done=%d  conditional=%d  blocked=%d  not_applicable=%d"
+             % (len(done), len(_statuses_of("conditional")),
+                len(_statuses_of("blocked")), len(_statuses_of("not_applicable"))))
     if a["kind"] is None:
         L.append("识别结果: 无法识别（前 3 字节 hex=%s；魔数需为 EX- 或 EX5）"
                  % (raw[:3].hex() or "<空>"))
@@ -456,6 +620,12 @@ def report(data):
                                  mql_header.OFF_VERSION)):
             val = a[key]
             L.append("  * %s@0x%X: %s" % (label, off, val if val else "<空槽>"))
+        L.append("  * 无 MQL VM 字节码（已实证）：build 6361 装入即 JIT 成原生 x64 —— "
+                 "4 KiB EXECUTE_READ 代码页 + ~60 KiB 常量/UNWIND 段；"
+                 "证明 4 条见 MISSING_EVIDENCE['decode_bytecode']")
+        L.append("  * 字符串池运行时可取（conditional）：脚本型 4/4 闭环；"
+                 "商业 EA 需 AllowDllImport=1 + Expert= 通道")
+        L.append("  * 源码级还原不可达：JIT 后无符号/无类型，只能走 x64 反向工程")
 
     # ---- 待确定 ----
     L.append(thin)
@@ -467,13 +637,16 @@ def report(data):
                  % (a["codec_guess"], " / ".join(CODEC_CANDIDATES)))
         L.append("  * 排除记录：zlib / bz2 / lzma 解不开（已试），体熵 7.96~8.00 ⇒ "
                  "排除标准压缩容器；但排除压缩 ≠ 证明加密")
-        L.append("  * 体内部字符串：未恢复（mql_strings 的扫描不能直接作用于原始体）")
-        L.append("  * 导入 / API 名表：未恢复（OrderSend/WebRequest/MetaQuotes 等"
-                 "在 40 个真实样本体内明文 0 命中）")
-        L.append("  * 字节码指令流与 opcode 真名：未产出（mql_opcodes 真名 0 条，"
-                 "只有 op_0xNN 占位）")
-        L.append("  * 可还原的 .mq4/.mq5 源码：未产出（emit_mql 未实现）")
-        L.append("  * 阶段阻塞点：%s（覆盖 %d 个未完成阶段）"
+        L.append("  * 体静态不可解（blocked）：%s" % BLOCKER_BODY_CODEC)
+        L.append("  * 字符串池（conditional，不是做不到）：%s" % BLOCKER_RUNTIME_POOL)
+        L.append("  * 导入 / API 名表（blocked）：随体一起被同一套混淆覆盖，"
+                 "磁盘层无解析依据（OrderSend/WebRequest/MetaQuotes 明文 0 命中）")
+        L.append("  * 字节码指令流与 opcode 真名：**目标物不存在**（not_applicable，"
+                 "不是待办）—— %s" % BLOCKER_NO_BYTECODE)
+        L.append("  * 可还原的 .mq4/.mq5 源码：**源码级还原不可达** —— %s"
+                 % BLOCKER_EMIT_X64)
+        L.append("  * 静态体取数阻塞点：%s —— 仅压住 decode_body / recover_imports "
+                 "两阶段；其余 %d 个未完成阶段各有自己的性质（见下）"
                  % (BLOCKER_BODY_CODEC, len(STAGES) - len(DONE_STAGES)))
 
     # ---- 缺什么证据 ----
@@ -483,13 +656,22 @@ def report(data):
         L.append("  identify: 需要一个真正的 EX4/EX5 文件（前 3 字节为 EX- 或 EX5）——")
         L.append("            当前输入连魔数都不匹配，先确认取样/切片是否正确。")
     for name in STAGES[len(DONE_STAGES):]:
-        L.append("  %s（blocked_by: %s）：" % (name, BLOCKER_BODY_CODEC))
+        v = st[name]
+        if v["status"] == "not_applicable":
+            L.append("  %s（status: not_applicable，blocked_by: %s）" % (name, v["blocked_by"]))
+            L.append("    —— 以下是「目标物不存在」的证明清单，不是待办：")
+        elif v["status"] == "conditional":
+            L.append("  %s（status: conditional，blocked_by: %s）" % (name, v["blocked_by"]))
+            L.append("    —— 以下是取池前置条件清单（条件满足即可取，不是算法缺失）：")
+        else:
+            L.append("  %s（status: %s，blocked_by: %s）" % (name, v["status"], v["blocked_by"]))
         for i, item in enumerate(MISSING_EVIDENCE[name], 1):
             L.append("    %d) %s" % (i, item))
 
     L.append(thin)
     L.append("【边界】本文件是进度账本：不做解密、不做指令解码、不生成伪代码；")
-    L.append("        任何「已解码」的字节都不会由本模块伪造返回。")
+    L.append("        任何「已解码」的字节都不会由本模块伪造返回；")
+    L.append("        blocked（缺条件）与 not_applicable（目标物不存在）分开登记。")
     L.append(rule)
     return "\n".join(L)
 
@@ -528,7 +710,7 @@ def _mk(kind="ex4", fmt=4, hdr=113, build=2425, codepage=1252, size=0x300,
 def _selftest():
     ok = 0
     print("=" * 70)
-    print(" ESK · mkit.mqldec 自检（阶段骨架 + 合成 EX；只验证「如实报进度」）")
+    print(" ESK · mkit.mqldec 自检（阶段真相表 + 合成 EX；只验证「如实报进度」）")
     print("=" * 70)
 
     def ck(cond, label, extra=""):
@@ -539,6 +721,16 @@ def _selftest():
         else:
             raise AssertionError("FAIL: %s %s" % (label, extra))
 
+    # 每阶段应有的 status 与 blocked_by（本版的核心断言表）
+    expect = {
+        "decode_body": ("blocked", BLOCKER_BODY_CODEC),
+        "recover_strings": ("conditional", BLOCKER_RUNTIME_POOL),
+        "recover_imports": ("blocked", BLOCKER_BODY_CODEC),
+        "decode_bytecode": ("not_applicable", BLOCKER_NO_BYTECODE),
+        "emit_mql": ("blocked", BLOCKER_EMIT_X64),
+    }
+    four_keys = {"done", "blocked_by", "note", "status"}
+
     # ---- 1) 阶段进度真相 ----
     st = stage_status()
     ck(tuple(st.keys()) == STAGES, "键顺序 == STAGES")
@@ -548,15 +740,15 @@ def _selftest():
        tuple(k for k, v in st.items() if v["done"]))
     for k in DONE_STAGES:
         ck(st[k]["blocked_by"] is None, "%s blocked_by=None" % k)
-        ck(set(st[k]) == {"done", "blocked_by", "note"} and bool(st[k]["note"]),
-           "%s 三键齐全且有 note" % k)
+        ck(set(st[k]) == four_keys and bool(st[k]["note"]),
+           "%s 四键齐全且有 note" % k)
     for k in STAGES[len(DONE_STAGES):]:
         v = st[k]
         ck(v["done"] is False, "%s done=False" % k)
-        ck(v["blocked_by"] == BLOCKER_BODY_CODEC, "%s blocked_by 正确" % k,
-           v["blocked_by"])
-        ck(set(v) == {"done", "blocked_by", "note"} and bool(v["note"]),
-           "%s 三键齐全且有 note" % k)
+        ck(v["blocked_by"] == expect[k][1], "%s blocked_by 各自为证" % k,
+           v["blocked_by"][:28] + "…")
+        ck(set(v) == four_keys and bool(v["note"]),
+           "%s 四键齐全且有 note" % k)
 
     # ---- 2) 合成 EX 能被 analyze 正确定位 ----
     raw = _mk("ex4", fmt=4, build=2425)
@@ -577,7 +769,7 @@ def _selftest():
     ck(a["codec_guess"] == "unknown", "codec_guess 默认 unknown", a["codec_guess"])
     ck(a["codec_guess"] in CODEC_CANDIDATES, "codec_guess 属于候选集")
     ck(a["codec_candidates"] == list(CODEC_CANDIDATES), "候选集原文一致")
-    ck(a["blocked_by"] == BLOCKER_BODY_CODEC, "analyze 报出阻塞点", a["blocked_by"])
+    ck(a["blocked_by"] == BLOCKER_BODY_CODEC, "analyze 报出静态阻塞点", a["blocked_by"])
     ck(a["stages_done"] == list(DONE_STAGES), "analyze 报出已完成阶段")
     e5 = analyze(_mk("ex5", build=6230))
     ck(e5["kind"] == "ex5" and e5["build"] == 6230, "合成 EX5 kind/build")
@@ -598,7 +790,8 @@ def _selftest():
             msg = str(ex)
             ck("体" in msg and "证据" in msg, "decode_body 抛 MqlDecodeError（%s）" % label,
                "len=%d" % len(msg))
-            ck(msg.count("体编码方式未确定") >= 1, "  消息点明「体编码方式未确定」（%s）" % label)
+            ck("RVA 混淆表" in msg and "内联解密" in msg,
+               "  消息点明静态判死根因（%s）" % label)
         else:
             raise AssertionError("FAIL: decode_body(%s) 居然返回了 %r" % (label, ret))
     try:
@@ -650,7 +843,7 @@ def _selftest():
     txt = report(raw)
     ck(all(h in txt for h in ("已确定", "待确定", "缺什么证据")),
        "report 三段小标题齐全")
-    ck(BLOCKER_BODY_CODEC in txt, "report 点出阻塞点")
+    ck(BLOCKER_BODY_CODEC in txt, "report 点出静态阻塞点")
     ck("trader.lifestyle" in txt, "report 含已提取的描述")
     ck(str(a["body_size"]) in txt and ("0x%X" % a["body_offset"]) in txt,
        "report 含体长与体起点")
@@ -675,6 +868,65 @@ def _selftest():
            for f in (stage_status, analyze, decode_body, recover_strings,
                      emit_mql, report)),
        "每个公开函数都有 docstring（若被 % 格式化会变成 None）")
+
+    # ---- 9) 本版新增：status 语义分叉 + 「目标物不存在」的登记 ----
+    ck(st["decode_bytecode"]["status"] == "not_applicable",
+       "① decode_bytecode status=not_applicable（目标物不存在）",
+       st["decode_bytecode"]["status"])
+    ck(st["decode_bytecode"]["done"] is False,
+       "① decode_bytecode 仍 done=False（不存在 ≠ 已完成）")
+    raised = []
+    for arg in (raw, b"", b"EX5", bytes(range(64))):
+        try:
+            emit_mql(arg)
+        except NotImplementedError:
+            raised.append(True)
+        else:
+            raised.append(False)
+    ck(all(raised) and len(raised) == 4,
+       "② emit_mql 对 4 种输入全部抛 NotImplementedError", raised)
+    try:
+        emit_mql(raw)
+    except NotImplementedError as ex:
+        m2 = str(ex)
+        ck("JIT" in m2 and "符号表" in m2 and "x64" in m2,
+           "② emit_mql 原因点明 JIT/符号表/x64")
+    rs_blk = st["recover_strings"]["blocked_by"]
+    ck(("进程" in rs_blk or "驻留" in rs_blk) and rs_blk == BLOCKER_RUNTIME_POOL,
+       "③ recover_strings blocked_by 含「进程/驻留」", rs_blk[:26] + "…")
+    ck(tuple(st.values())[0] is not None and tuple(st) == STAGES,
+       "④ 阶段键集合仍与 STAGES 一致", "%d 阶段" % len(st))
+    ck(all(isinstance(v["note"], str) and v["note"].strip()
+           for v in st.values()),
+       "⑤ 每阶段 note 非空", min(len(v["note"]) for v in st.values()))
+    ck(all(v["status"] in STAGE_STATUS_KINDS for v in st.values()),
+       "status 取值均合法", "/".join(STAGE_STATUS_KINDS))
+    ck(all(v["done"] is (v["status"] == "done") for v in st.values()),
+       "done 与 status 保持一致（done ⟺ status==done）")
+    ck(st["recover_strings"]["status"] == "conditional"
+       and st["recover_strings"]["done"] is False,
+       "recover_strings 为 conditional 而非 done")
+    ck(st["recover_imports"]["status"] == "blocked",
+       "recover_imports 仍为 blocked（非 conditional）",
+       st["recover_imports"]["status"])
+    ck(len(MISSING_EVIDENCE["decode_bytecode"]) == 4,
+       "decode_bytecode 证明清单恰 4 条",
+       len(MISSING_EVIDENCE["decode_bytecode"]))
+    bl = " ".join(MISSING_EVIDENCE["decode_bytecode"])
+    ck(all(t in bl for t in ("25s", "12ms", "9.3%", "76.6%", "96B", "4/4", "3/3")),
+       "证明清单含 4 条实证数字（25s/12ms/9.3%/76.6%/96B）")
+    ck("假" not in "".join(MISSING_EVIDENCE["recover_strings"]) and
+       any(("进程" in e or "驻留" in e)
+           for e in MISSING_EVIDENCE["recover_strings"]),
+       "recover_strings 清单是取池前置条件（含进程/驻留）")
+    ck("源码级还原不可达" in txt and "not_applicable" in txt,
+       "report 明示「源码级还原不可达」并标出 not_applicable")
+    ck(a["stage_status"] == {n: st[n]["status"] for n in STAGES}
+       and a["stages_not_applicable"] == ["decode_bytecode"]
+       and a["source_level_reachable"] is False,
+       "analyze 暴露 status 快照 + not_applicable + 不可达标志")
+    ck(SOURCE_LEVEL_REACHABLE is False and BLOCKER_BODY_CODEC != "体编码方式未知",
+       "旧结论「体编码方式未知」已被实证结论替换")
 
     print("-" * 70)
     print("自检 %d 项通过" % ok)

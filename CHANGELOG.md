@@ -1903,4 +1903,60 @@ sibling_map 96,414 / file_extent 175,595 / drec 249,406 / dirstats 22 / snap_nam
 
 ---
 
-<sub>ESK · **Calmgh06**</sub>
+<sub>ESK · **Calmgh06**</sub>## [1.7.25] - 2026-11-29
+
+### 收尾：把结论固化，并把「做不到」分成四种状态
+
+#### 1. `mkit/mql_exec.py`（542 行，自检 5 项）
+
+运行时**代码页/数据段定位**与画像：
+
+- `code_page_from_pool(va)` = `(va & ~0xFFF) − 0x1000`；数据段 = 代码页 `+0x1000`
+  （实测 4 次运行偏差 0）
+- `page_metrics()`：熵 / zero_frac / zero_run_ratio / ndist / ptr_frac / printable / exec_hints
+- `is_code_page()`：**七判据逐条返回 `{criterion, ok, value, threshold}`**，
+  不只给 bool；`prot` 未传时第 6 条记 `unknown` 而**不算失败**（避免假阴性）
+- 真实代码页 dump 实测 **7/7 全过**：`ent=5.4761`、`zero_frac=0.2466`、
+  `zero_run_ratio=0.4653`、`ndist=196`、`ptr_frac=0.082`、`prot&0xF0=32`、`printable=0.3315`
+- `compare_pages()` 用于「同程序 vs 换程序」判别（实测 9.3% vs 76.6%）
+- 筛选强度：全快照 **32101 个 4KiB 块 → 1 个**；自检里断言「8 字节指针数组噪声块必须被挡住」
+
+#### 2. `mkit/mql_load.py`（运行时只读取池）
+
+只读扫描终端私有区取池；**复用 `mql_pool` 的解析，不重写**；无权限时抛
+`MqlLoadError` 而**不返回空结果冒充「没找到池」**。
+
+#### 3. `mkit/mqldec.py` 阶段真相表（691 → 943 行，自检 102 → 119 项）
+
+新增 `status` 键，把「做不到」分成四种，**不再混为一谈**：
+
+| status | 含义 | 对应阶段 |
+|---|---|---|
+| `done` | 已实证可用 | identify / extract_header / locate_body / detect_body_codec |
+| `conditional` | 有前置条件但可做 | **recover_strings**（需进程在跑 + 池已解码驻留；商业 EA 另需 `AllowDllImport=1` + `Expert=`） |
+| `not_applicable` | **目标物不存在** | **decode_bytecode**（build 6361 装入即 JIT，MQL VM 字节码从不存在） |
+| `blocked` | 目标物存在但当前方法拿不到 | decode_body / recover_imports / emit_mql |
+
+`SOURCE_LEVEL_REACHABLE = False` 常量固定导出；`MISSING_EVIDENCE` 语义按阶段分叉
+（`decode_bytecode` 那 4 条是「目标物不存在」的**证明清单**，`recover_strings` 那 4 条是
+**取池前置条件清单**）。新增 17 项断言含：`done ⟺ status=="done"`、
+`decode_bytecode` 证明恰 4 条且含 25s/4/4、12ms/3/3、9.3%/76.6%、首 96B 可解码。
+
+#### 4. `docs/MQL_FINDINGS.md`（182 行，49 项索引）
+
+EX4/EX5 全套实测结论汇编：33 条编号结论（每条带证据强度与数字）+ 11 项交付边界
+（8 可交付 / 3 不可交付）+ **5 条作废结论**（R1 `EX4\0` 魔数误写、R2 熵判据当加密证据、
+R3 代码页当源文件编码、R4 `bb_bg.bmp` 当锚点、R5 代码镜像「不驻留」）。
+
+### FEATURES 同步
+
+`docs/FEATURES.md` 的 EX4/EX5 行按事实改写：明确列出三条**不可达**
+（体解码 / VM 字节码 / 可读源码），不再用 `[~]` 暗示「待办」。
+
+### 验证
+
+`mql_exec` 5 项、`mqldec` 119 项、`mql_load` 自检、`mql_pool` 5 项、
+`mql_resource` 73 项、`mql_gtcheck` 7 项；`selftest_new` 45 项；
+`selftest_all` 全量纳入后须 0 失败。
+
+

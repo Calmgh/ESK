@@ -4,7 +4,7 @@
 # ============================================================
 """mkit 包：自研电子数据取证解析工具集。"""
 
-__version__ = "1.7.24"
+__version__ = "1.7.25"
 __author__ = "Calmgh06"
 __watermark__ = "ESK by Calmgh06"
 
@@ -51,6 +51,8 @@ __all__ = [
     "vhdx",
     "autodetect",
     "mql",
+    "mql_exec",
+    "mql_load",
     "mql_gtcheck",
     "mql_pool",
     "mql_resource",
@@ -162,6 +164,8 @@ MODULE_DOC = {
     "mql_resource": "EX4/EX5 资源记录表（156B 定长，名字/偏移/长度/类型/序号；载荷为密文）",
     "mql_pool": "EX5 字符串池记录（A 形态 [u32 X][u32 0][type][len][UTF-16]；B 形态 varint 表）",
     "mql_gtcheck": "ground truth 验收器（用已编译源码的字面量命中率验收，不靠字节相等）",
+    "mql_load": "运行时只读取池（只读扫描 terminal64 私有区；无权限抛错不返回空）",
+    "mql_exec": "执行期代码页定位（(池串VA&~0xFFF)-0x1000 + 七判据逐条明细）",
 }
 
 
