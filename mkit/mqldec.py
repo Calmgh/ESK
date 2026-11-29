@@ -1,0 +1,688 @@
+# ============================================================
+#  ESK  ·  Calmgh06
+#  Electronic Software Kit  |  MQL4/MQL5 (EX4/EX5) 反编译
+# ============================================================
+
+"""mqldec.py —— EX4/EX5 反编译的**阶段性骨架**（先划阶段，再如实报进度）
+
+定位（先读这一段，再读代码）
+----------------------------
+本模块不是反编译器。它是一条 9 阶段流水线的**进度账本**：
+前 4 个阶段真能跑、输出可断言；第 5 阶段起一律 ``done=False``，
+并逐条写明「还缺什么证据」。
+
+为什么这样切
+------------
+EX4/EX5 反编译的瓶颈不在「指令解码」，而在**体（``0x2D8`` 之后）的编码方式**。
+体没解开，字符串、导入表、字节码全部无从谈起。所以先把阶段切开、把阻塞点
+单点化，比写一个「猜字节」的伪反编译有用。``stage_status()`` 就是给上层和
+人看的进度真相。
+
+已实现（4 个阶段，字段均已在真实样本上核实）
+--------------------------------------------
+======================  ========================================================
+阶段                     产物 / 依据
+======================  ========================================================
+``identify``            魔数 ``EX-`` → ``"ex4"``、``EX5`` → ``"ex5"``；178/178 零误判
+``extract_header``      format_version u8@3、header_version u16@4、build u16@6、
+                        codepage u32@16=1252、描述@0xA8、链接@0x1A8、版本号@0x2A8
+``locate_body``         头部总长 ``0x2D8``（``0x2B8~0x2D8`` 在 179/179 个文件里
+                        全零）；``body_offset=0x2D8``、``body_size=len-0x2D8``
+``detect_body_codec``   只产出**候选集合 + 默认 unknown + 排除记录**，不产出结论
+======================  ========================================================
+
+``detect_body_codec`` 之所以算 done，是因为它的交付物**本来**就是「候选与排除」：
+体熵 7.96~8.00、zlib / bz2 / lzma 三种标准容器全部解不开 ⇒ 排除「标准压缩」；
+但**排除压缩不等于证明加密**（也可能是自定义块格式、二次编码、带混淆的字节码），
+所以 ``codec_guess`` 恒为 ``"unknown"``，四选一的结论一个都不给。
+这不是偷懒，是没证据。想让它「看起来更完整」而填 ``aes_ecb`` 之类，就是伪造。
+
+不实现（5 个阶段，一律 ``done=False``）
+---------------------------------------
+* ``decode_body``      : 体编码方式未确定 —— 解不开就不能往下走
+* ``recover_strings``  : 阶段判据是「**从体里**取字符串」；体内字符串未恢复。
+  头部三个 UTF-16 槽**不属于**本阶段，已由 ``recover_strings()`` 单独如实返回
+  （每项都带 ``source="header_slot"``，不冒充体内字符串）
+* ``recover_imports``  : 导入表在体内，体未解开 ⇒ 无从恢复
+* ``decode_bytecode``  : 字节码在体内，且 ``mql_opcodes`` 真名 0 条 ⇒ 连指令名都
+  无权威来源
+* ``emit_mql``         : 反编译输出的最后一步，前四阶段全 done 才谈得上
+
+硬边界
+------
+``decode_body()`` **绝不返回伪造的「已解码」字节**：当前一律抛 ``MqlDecodeError``，
+消息里写清「需要什么证据才能解」。``emit_mql()`` 抛 ``NotImplementedError``。
+两个函数宁可直接失败，也不产出一个看起来像源码的字符串。
+
+前置依赖
+--------
+* ``mkit.mql_header``：头部字段与体起点全部来自它（已核实），本模块不复算；
+* 真实样本统计结论（熵区间、压缩排除、明文 API 名 0 命中）：本模块只引用，不重测；
+* **未具备**：MQL 终端（``metaeditor.exe`` / ``terminal.exe``）与任一 EA 源码的配对样本
+  —— 这是打通 ``decode_body`` 最现实的一条证据链，逐条见 ``MISSING_EVIDENCE``。
+"""
+
+import struct
+
+try:                                            # 作为包导入
+    from . import mql_header
+except ImportError:                             # 直接 python mkit/mqldec.py 时
+    import os as _os
+    import sys as _sys
+    _sys.path.insert(0, _os.path.dirname(_os.path.dirname(
+        _os.path.abspath(__file__))))
+    import mkit.mql_header as mql_header
+
+__all__ = [
+    "MqlDecodeError",
+    "STAGES",
+    "DONE_STAGES",
+    "BLOCKER_BODY_CODEC",
+    "CODEC_CANDIDATES",
+    "MISSING_EVIDENCE",
+    "stage_status",
+    "analyze",
+    "decode_body",
+    "recover_strings",
+    "emit_mql",
+    "report",
+]
+
+_BYTES_LIKE = (bytes, bytearray, memoryview)
+
+#: 头部总长（= 体起点）。179/179 真实样本里 0x2B8~0x2D8 全零。
+BODY_OFFSET = mql_header.HEADER_SIZE
+
+# ---------------------------------------------------------------------------
+# 阶段划分
+# ---------------------------------------------------------------------------
+#: 已完成阶段（真实实现，输出可断言）
+DONE_STAGES = (
+    "identify",
+    "extract_header",
+    "locate_body",
+    "detect_body_codec",
+)
+
+#: 全部阶段，有序。DONE_STAGES 是它的前缀，顺序即流水线顺序。
+STAGES = DONE_STAGES + (
+    "decode_body",
+    "recover_strings",
+    "recover_imports",
+    "decode_bytecode",
+    "emit_mql",
+)
+
+#: 唯一的阻塞点原文。5 个未完成阶段全部挂在它上面。
+BLOCKER_BODY_CODEC = "体编码方式未知"
+
+#: 体编码方式的候选。**全是候选，没有一个被证实**；默认取 "unknown"。
+CODEC_CANDIDATES = ("unknown", "aes_ecb", "custom_block", "stream")
+
+# ---------------------------------------------------------------------------
+# 每个未完成阶段「缺什么证据」的原文清单（report() 逐条打印）
+# ---------------------------------------------------------------------------
+MISSING_EVIDENCE = {
+    "decode_body": (
+        "同一 EA 的多个 build 样本对（只改程序版本号/描述后重编译），用来分辨"
+        "头部之外哪些字节随编译变化、哪些恒定 —— 没有对照就分不出「密文」与「元数据」",
+        "体内块结构证据：体长是否 16/32 字节对齐、分块熵是否均匀。只有对齐 + 块内均匀"
+        "才支持 aes_ecb / custom_block；否则应倾向 stream。当前没有任何一份体满足该判据",
+        "密钥材料来源：AES 类方案无密钥无法验证。需要 (a) 官方/公开文档里的方案说明，"
+        "或 (b) 从终端进程内存里取到的密钥字节，或 (c) 已知明文对反推出的 keystream",
+        "已知明文锚点：拿一个自己能编译的 EA（源码在手），用它的 .mq4/.mq5 与 .ex4/.ex5"
+        " 配对，才能验证任何一种解码链路是否真的把体还原成了可读结构",
+        "MQL 终端环境（metaeditor.exe / terminal.exe）的合法安装副本，用于对照编译产物"
+        "与运行时内存布局；无终端只剩静态猜测，而静态猜测已被熵与压缩排除堵死",
+    ),
+    "recover_strings": (
+        "decode_body 完成：字符串表在体内部，体未解开前从中提取的「字符串」都是噪声",
+        "体内字符串存放形态的正面证据。反证已完成：OrderSend / WebRequest / MetaTrader"
+        " / MQL5 / MetaQuotes 在 40 个真实样本体内明文 0 命中 ⇒ 至少不是裸 ASCII/UTF-16",
+        "一份能把「已知源码里的字面量」与体内字节序列对上的样本，用来确认字面量是否"
+        "按字符串表集中存放、是否带长度前缀、是否二次编码",
+    ),
+    "recover_imports": (
+        "decode_body 完成：导入表位于体内部，体未解开时不存在可解析的导入结构",
+        "一个确实调用 WebRequest / OrderSend 的最小 EA 样本，用于确认导入名的编码形态"
+        "（明文名 0 命中已经把「裸字符串表」这一假设排除）",
+        "导入名的排序/编号依据（按名散列还是按序号），否则即使拿到名字也无法还原顺序",
+    ),
+    "decode_bytecode": (
+        "decode_body 完成：字节码在体内部，体未解开时谈不上指令切分",
+        "权威 opcode 表：mkit.mql_opcodes 当前真名 0 条，只有 op_0xNN 占位。需要官方/公开"
+        "的 EX4/EX5 指令编码资料，或运行时 trace（在终端里跑 EA 抓指令流）做交叉验证",
+        "指令宽度/操作数编码的自洽性检验集：需要多个可对照的 build，用控制流图自洽性"
+        "（跳转目标必须落在指令边界上）验证宽度假设，否则任何切分都只是对齐巧合",
+    ),
+    "emit_mql": (
+        "recover_strings（体内） / recover_imports / decode_bytecode 三个阶段全部 done",
+        "目标语法世代：MQL4 build 600 之前/之后、以及 MQL5，三者语义不同。没有该信息"
+        "只能输出「伪代码」，而伪代码在取证语境里等于伪造证据",
+        "语义还原规则：栈机 → 表达式、局部变量槽位分配、内建函数签名。在 0 条 opcode"
+        "真名的前提下，这些一条都无法落地",
+    ),
+}
+
+# ---------------------------------------------------------------------------
+# 阶段说明原文
+# ---------------------------------------------------------------------------
+_DONE_NOTES = {
+    "identify":
+        "魔数比对完成：EX- → ex4，EX5 → ex5（178 个真实样本零误判）。只认魔数，不猜家族。",
+    "extract_header":
+        "已取 format_version(u8@3) / header_version(u16@4) / build(u16@6) / "
+        "codepage(u32@16)，以及三个 UTF-16 槽：描述@0xA8、链接@0x1A8、版本号@0x2A8。",
+    "locate_body":
+        "头部总长按 0x2D8 取：body_offset=0x2D8、body_size=len-0x2D8。"
+        "0x2B8~0x2D8 全零是 179/179 的观测；非零时 mql_header 已给出告警。",
+    "detect_body_codec":
+        "只产出候选集合 + 排除记录：熵 7.96~8.00、zlib/bz2/lzma 解不开 ⇒ 排除标准压缩容器。"
+        "结论仍为 unknown（排除压缩 ≠ 证明加密），四选一一个都不给。",
+}
+
+_BLOCKED_NOTES = {
+    "decode_body":
+        "体编码方式未确定，解不开就不能往下走；证据清单见 MISSING_EVIDENCE['decode_body']。",
+    "recover_strings":
+        "体内字符串未恢复（本阶段判据是「从体里取」）。头部三个槽不属本阶段，"
+        "已由 recover_strings() 单独如实返回；证据见 MISSING_EVIDENCE['recover_strings']。",
+    "recover_imports":
+        "导入表在体内，体未解开 ⇒ 无从恢复；证据见 MISSING_EVIDENCE['recover_imports']。",
+    "decode_bytecode":
+        "字节码在体内，且 mql_opcodes 真名 0 条 ⇒ 连指令名都无权威来源；"
+        "证据见 MISSING_EVIDENCE['decode_bytecode']。",
+    "emit_mql":
+        "反编译输出的最后一步，前置四阶段全 done 才谈得上；"
+        "证据见 MISSING_EVIDENCE['emit_mql']。",
+}
+
+#: 头部三个已核实的 UTF-16LE 文本槽：(字段名, 偏移, 槽宽)
+_HEADER_TEXT_SLOTS = (
+    ("description", mql_header.OFF_DESCRIPTION, mql_header.SLOT_DESCRIPTION),
+    ("link", mql_header.OFF_LINK, mql_header.SLOT_LINK),
+    ("program_version", mql_header.OFF_VERSION, mql_header.SLOT_VERSION),
+)
+
+#: analyze() 里体起始字节的取样长度（hex 展示用）
+_HEAD_HEX_LEN = 16
+
+
+class MqlDecodeError(ValueError):
+    """本模块的语义/参数错误：非 bytes-like 输入，或体编码方式未确定而无法解码。"""
+
+
+def _as_bytes(data, what="data"):
+    """统一成 bytes；非 bytes-like 直接报错（不静默吞掉）"""
+    if isinstance(data, _BYTES_LIKE):
+        return bytes(data)
+    raise MqlDecodeError("%s 需为 bytes/bytearray/memoryview，收到 %s"
+                         % (what, type(data).__name__))
+
+
+# ---------------------------------------------------------------------------
+# 阶段进度真相
+# ---------------------------------------------------------------------------
+def stage_status():
+    """每个阶段的真实进度。**这是本模块唯一的价值所在，不许美化。**
+
+    返回 ``{阶段名: {"done": bool, "blocked_by": str|None, "note": str}}``，
+    键顺序与 ``STAGES`` 完全一致。
+
+    当前只有 ``identify`` / ``extract_header`` / ``locate_body`` /
+    ``detect_body_codec`` 为 ``done=True``；``decode_body`` 及其后 4 个阶段
+    全部 ``done=False``，``blocked_by`` 一律为 ``"体编码方式未知"``。
+    """
+    out = {}
+    for name in STAGES:
+        if name in DONE_STAGES:
+            out[name] = {"done": True, "blocked_by": None,
+                         "note": _DONE_NOTES[name]}
+        else:
+            out[name] = {"done": False, "blocked_by": BLOCKER_BODY_CODEC,
+                         "note": _BLOCKED_NOTES[name]}
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 已实现：头部 + 体定位 + 编码候选（只报候选，不报结论）
+# ---------------------------------------------------------------------------
+def analyze(data):
+    """头部字段 + 体定位 + 编码候选。
+
+    返回固定键：
+    ``kind`` / ``format_version`` / ``header_version`` / ``build`` / ``codepage`` /
+    ``size`` / ``header_size`` / ``body_offset`` / ``body_size`` /
+    ``body_head_hex`` / ``description`` / ``link`` / ``program_version`` /
+    ``codec_guess`` / ``codec_candidates`` / ``codec_evidence`` /
+    ``stages_done`` / ``blocked_by`` / ``header_notes``
+
+    * ``body_head_hex``：体起始 16 字节的 hex，**只作断言/人工比对**，不是解析结果；
+    * ``codec_guess``：识别成功时恒为 ``"unknown"``（无证据可选定），
+      非 EX4/EX5 时为 ``None``（根本谈不上体编码）。
+    """
+    raw = _as_bytes(data)
+    hdr = mql_header.analyze(raw)
+    kind = hdr.get("kind")
+
+    body_offset = hdr.get("body_offset")
+    body_size = hdr.get("body_size")
+    if body_offset is None:
+        body_head_hex = None
+    else:
+        body_head_hex = raw[body_offset:body_offset + _HEAD_HEX_LEN].hex()
+
+    out = {
+        "kind": kind,
+        "format_version": hdr.get("format_version"),
+        "header_version": hdr.get("header_version"),
+        "build": hdr.get("build"),
+        "codepage": hdr.get("codepage"),
+        "size": hdr.get("size"),
+        "header_size": BODY_OFFSET,
+        "body_offset": body_offset,
+        "body_size": body_size,
+        "body_head_hex": body_head_hex,
+        "description": hdr.get("description"),
+        "link": hdr.get("link"),
+        "program_version": hdr.get("program_version"),
+        "codec_guess": "unknown" if kind is not None else None,
+        "codec_candidates": list(CODEC_CANDIDATES),
+        "codec_evidence": [
+            "体整体熵 7.96~8.00（前置实测区间），形态像密文或高压缩数据",
+            "zlib / bz2 / lzma 三种标准容器解码全部失败 ⇒ 排除「标准压缩」",
+            "排除压缩不等于证明加密：也可能是自定义块格式、二次编码或带混淆的字节码",
+            "无密钥材料、无块结构证据、无已知明文锚点 ⇒ 四个候选里无法选定",
+        ],
+        "stages_done": list(DONE_STAGES),
+        "blocked_by": (BLOCKER_BODY_CODEC if kind is not None
+                       else "非 EX4/EX5，未进入阶段流水线"),
+        "header_notes": list(hdr.get("notes") or []),
+    }
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 未实现：体解码（绝不给伪造字节）
+# ---------------------------------------------------------------------------
+def decode_body(data, method=None, key=None):
+    """体解码 —— **当前一律失败**，并写清需要什么证据。
+
+    ``method`` 只接受 ``CODEC_CANDIDATES`` 内的候选名，但它们**全部未被证实**，
+    所以即便点名 ``"aes_ecb"`` 也照样抛 ``MqlDecodeError``；``key`` 同理——
+    给一把 key 只能证明「有密钥材料」，证明不了「这就是那把 key，这就是那个方案」。
+
+    本函数**永不返回伪造的「已解码」字节**：返回一个像模像样的 bytes，比直接报错
+    危险得多——上层会把它当成还原出来的体继续往下解码。
+
+    抛出 ``MqlDecodeError``：``str(exc)`` 含「体」与「证据」二字，并逐条列出
+    ``MISSING_EVIDENCE["decode_body"]``。
+    """
+    raw = _as_bytes(data)
+
+    if method is not None and method not in CODEC_CANDIDATES:
+        reason = ("体编码方式未确定：method=%r 不在已知候选集 %s 内，"
+                  "不存在可尝试的解码链路" % (method, "/".join(CODEC_CANDIDATES)))
+    elif method in ("aes_ecb", "custom_block", "stream"):
+        reason = ("体编码方式未确定：method=%r 只是候选名，从未在真实样本上证实；"
+                  "无块结构证据、无方案文档，试了也只能得到噪声" % (method,))
+    elif method == "unknown":
+        reason = "体编码方式未确定：调用方自己给的也是 unknown"
+    else:
+        reason = ("体编码方式未确定：四个候选 %s 全部没有证据支撑，默认 unknown"
+                  % "/".join(CODEC_CANDIDATES))
+
+    if key is not None:
+        n = len(key) if isinstance(key, _BYTES_LIKE) else -1
+        if n < 0:
+            reason += ("；并且 key 不是 bytes-like（收到 %s）——即便如此，"
+                       "缺的也不是密钥类型，而是方案本身" % type(key).__name__)
+        else:
+            # 只报长度，不回显密钥内容
+            reason += ("；已收到 %d 字节密钥材料，但有 key 不等于有方案："
+                       "算法、模式、IV/nonce、密钥派生的位置全都未知" % n)
+
+    lines = ["%s。本模块不会返回伪造的「已解码」字节。" % reason,
+             "要推进 decode_body，需要以下证据（缺一不可）："]
+    for i, item in enumerate(MISSING_EVIDENCE["decode_body"], 1):
+        lines.append("  %d) %s" % (i, item))
+    lines.append("（本次输入 %d 字节，仅用于记录：没有对它做任何变换）" % len(raw))
+    raise MqlDecodeError("\n".join(lines))
+
+
+# ---------------------------------------------------------------------------
+# 部分实现：只取头部三个槽的字符串
+# ---------------------------------------------------------------------------
+def recover_strings(data):
+    """取字符串 —— **只取头部三个已核实的 UTF-16LE 槽**。
+
+    返回 ``[{"field","offset","slot","text","source"}]``；空槽不产出条目，
+    因此全空样本返回空列表 ``[]``（不是 ``[None, None, None]``）。
+
+    为什么体内字符串一个都不返回
+    ----------------------------
+    1. 体内字符串位于 ``0x2D8`` 之后的体里，而体的编码方式未确定 —— 体没解开，
+       从里面切出来的任何「字符串」都只是噪声，不是证据；
+    2. 反证已经做过：``OrderSend`` / ``WebRequest`` / ``MetaTrader`` / ``MQL5`` /
+       ``MetaQuotes`` 在 40 个真实样本体内明文 0 命中，说明内置 API 名不是裸
+       ASCII/UTF-16 存放，「按明文扫体」这条路对真实文件不成立；
+    3. 本函数返回的每项都带 ``source="header_slot"``，明确标示来源，绝不冒充体内字符串。
+    """
+    raw = _as_bytes(data)
+    hdr = mql_header.analyze(raw)
+    out = []
+    for field, off, slot in _HEADER_TEXT_SLOTS:
+        text = hdr.get(field)
+        if text:
+            out.append({
+                "field": field,
+                "offset": off,
+                "slot": slot,
+                "text": text,
+                "source": "header_slot",
+            })
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 未实现：输出 .mq4/.mq5
+# ---------------------------------------------------------------------------
+def emit_mql(data):
+    """输出 MQL 源码 —— **未实现**，抛 ``NotImplementedError``。
+
+    依赖 ``STAGES`` 里除前 4 项之外的**全部**阶段：``decode_body`` /
+    ``recover_strings``（体内） / ``recover_imports`` / ``decode_bytecode``。
+    一阶段不通，输出就只能是「看起来像源码的字符串」——那对取证是负价值。
+    """
+    raw = _as_bytes(data)
+    raise NotImplementedError(
+        "emit_mql 未实现：它依赖 decode_body / recover_strings(体内) / "
+        "recover_imports / decode_bytecode 全部 done；当前这些阶段被「%s」阻塞"
+        "（进度 %d/%d）。本次输入 %d 字节，未产出任何源码文本。"
+        % (BLOCKER_BODY_CODEC, len(DONE_STAGES), len(STAGES), len(raw))
+    )
+
+
+# ---------------------------------------------------------------------------
+# 一页报告
+# ---------------------------------------------------------------------------
+def report(data):
+    """一页文字进度报告，三段固定小标题：「已确定」「待确定」「缺什么证据」。
+
+    垃圾输入不崩：识别失败时打印「无法识别」，三段小标题照旧出现。
+    """
+    raw = _as_bytes(data)
+    a = analyze(raw)
+    rule = "=" * 70
+    thin = "-" * 70
+    L = [rule,
+         " ESK · mkit.mqldec —— EX4/EX5 反编译进度报告（阶段性骨架，不是反编译器）",
+         rule]
+
+    done = [k for k, v in stage_status().items() if v["done"]]
+    L.append("阶段进度: %d/%d done   [%s]" % (len(done), len(STAGES), " ".join(done)))
+    if a["kind"] is None:
+        L.append("识别结果: 无法识别（前 3 字节 hex=%s；魔数需为 EX- 或 EX5）"
+                 % (raw[:3].hex() or "<空>"))
+    else:
+        L.append("识别结果: %s  格式版本 %s  头部版本 %s  build %s  代码页 %s  "
+                 "总长 %d 字节"
+                 % (a["kind"], a["format_version"], a["header_version"],
+                    a["build"], a["codepage"], a["size"]))
+
+    # ---- 已确定 ----
+    L.append(thin)
+    L.append("【已确定】")
+    if a["kind"] is None:
+        L.append("  * 无。数据未通过魔数识别（kind=None），头部字段与体位置一律未确定。")
+        L.append("  * 可以确定的只有「不是 EX4/EX5」这一条否定结论。")
+    else:
+        L.append("  * 魔数 → kind=%s（EX- 为 ex4，EX5 为 ex5）" % a["kind"])
+        L.append("  * 格式版本 u8@3=%s  头部版本 u16@4=%s  build u16@6=%s  "
+                 "代码页 u32@16=%s"
+                 % (a["format_version"], a["header_version"], a["build"],
+                    a["codepage"]))
+        if a["body_offset"] is None:
+            L.append("  * 头部不完整（短于 0x%X），体位置未确定" % BODY_OFFSET)
+        else:
+            L.append("  * 头部总长 0x%X（179/179 真实样本 0x2B8~0x2D8 全零）；"
+                     "体起点 body_offset=0x%X，体长 body_size=%d 字节"
+                     % (BODY_OFFSET, a["body_offset"], a["body_size"]))
+            L.append("  * 体起始 %d 字节 hex: %s（仅作断言/比对，不是解析结果）"
+                     % (_HEAD_HEX_LEN, a["body_head_hex"]))
+        for label, key, off in (("描述", "description", mql_header.OFF_DESCRIPTION),
+                                ("链接", "link", mql_header.OFF_LINK),
+                                ("程序版本号", "program_version",
+                                 mql_header.OFF_VERSION)):
+            val = a[key]
+            L.append("  * %s@0x%X: %s" % (label, off, val if val else "<空槽>"))
+
+    # ---- 待确定 ----
+    L.append(thin)
+    L.append("【待确定】")
+    if a["kind"] is None:
+        L.append("  * 全部待确定：样本连魔数都没过，任何字段/结构都无从谈起。")
+    else:
+        L.append("  * 体编码方式：codec_guess=%r，候选 %s —— 全部未证实，一个都不选"
+                 % (a["codec_guess"], " / ".join(CODEC_CANDIDATES)))
+        L.append("  * 排除记录：zlib / bz2 / lzma 解不开（已试），体熵 7.96~8.00 ⇒ "
+                 "排除标准压缩容器；但排除压缩 ≠ 证明加密")
+        L.append("  * 体内部字符串：未恢复（mql_strings 的扫描不能直接作用于原始体）")
+        L.append("  * 导入 / API 名表：未恢复（OrderSend/WebRequest/MetaQuotes 等"
+                 "在 40 个真实样本体内明文 0 命中）")
+        L.append("  * 字节码指令流与 opcode 真名：未产出（mql_opcodes 真名 0 条，"
+                 "只有 op_0xNN 占位）")
+        L.append("  * 可还原的 .mq4/.mq5 源码：未产出（emit_mql 未实现）")
+        L.append("  * 阶段阻塞点：%s（覆盖 %d 个未完成阶段）"
+                 % (BLOCKER_BODY_CODEC, len(STAGES) - len(DONE_STAGES)))
+
+    # ---- 缺什么证据 ----
+    L.append(thin)
+    L.append("【缺什么证据】")
+    if a["kind"] is None:
+        L.append("  identify: 需要一个真正的 EX4/EX5 文件（前 3 字节为 EX- 或 EX5）——")
+        L.append("            当前输入连魔数都不匹配，先确认取样/切片是否正确。")
+    for name in STAGES[len(DONE_STAGES):]:
+        L.append("  %s（blocked_by: %s）：" % (name, BLOCKER_BODY_CODEC))
+        for i, item in enumerate(MISSING_EVIDENCE[name], 1):
+            L.append("    %d) %s" % (i, item))
+
+    L.append(thin)
+    L.append("【边界】本文件是进度账本：不做解密、不做指令解码、不生成伪代码；")
+    L.append("        任何「已解码」的字节都不会由本模块伪造返回。")
+    L.append(rule)
+    return "\n".join(L)
+
+
+# ------------------------------------------------------------
+# 自检（合成数据）
+# ------------------------------------------------------------
+def _mk(kind="ex4", fmt=4, hdr=113, build=2425, codepage=1252, size=0x300,
+        desc="trader.lifestyle", link="https://example.com/ea", ver="1.00",
+        seed=37):
+    """自己造一个合规合成 EX：只用 mql_header 的**公开常量**，不调它的私有函数"""
+    buf = bytearray(size)
+    buf[0:3] = mql_header.MAGIC_EX5 if kind == "ex5" else mql_header.MAGIC_EX4
+    buf[3] = fmt
+    struct.pack_into("<H", buf, 4, hdr)
+    struct.pack_into("<H", buf, 6, build)
+    struct.pack_into("<H", buf, 8, 4096)
+    struct.pack_into("<H", buf, 10, 32768)
+    struct.pack_into("<H", buf, 12, 6144)
+    struct.pack_into("<I", buf, 16, codepage)
+
+    def put(off, s, slot):
+        if s is None:
+            return
+        raw = s.encode("utf-16-le")[:slot - 2]
+        buf[off:off + len(raw)] = raw
+
+    put(mql_header.OFF_DESCRIPTION, desc, mql_header.SLOT_DESCRIPTION)
+    put(mql_header.OFF_LINK, link, mql_header.SLOT_LINK)
+    put(mql_header.OFF_VERSION, ver, mql_header.SLOT_VERSION)
+    for i in range(mql_header.HEADER_SIZE, size):
+        buf[i] = (i * seed + 11) & 0xFF
+    return bytes(buf)
+
+
+def _selftest():
+    ok = 0
+    print("=" * 70)
+    print(" ESK · mkit.mqldec 自检（阶段骨架 + 合成 EX；只验证「如实报进度」）")
+    print("=" * 70)
+
+    def ck(cond, label, extra=""):
+        nonlocal ok
+        if cond:
+            ok += 1
+            print("  [PASS] %-46s %s" % (label, extra))
+        else:
+            raise AssertionError("FAIL: %s %s" % (label, extra))
+
+    # ---- 1) 阶段进度真相 ----
+    st = stage_status()
+    ck(tuple(st.keys()) == STAGES, "键顺序 == STAGES")
+    ck(len(STAGES) == 9, "阶段数 9", len(STAGES))
+    ck(tuple(k for k, v in st.items() if v["done"]) == DONE_STAGES,
+       "只有前 4 阶段 done=True",
+       tuple(k for k, v in st.items() if v["done"]))
+    for k in DONE_STAGES:
+        ck(st[k]["blocked_by"] is None, "%s blocked_by=None" % k)
+        ck(set(st[k]) == {"done", "blocked_by", "note"} and bool(st[k]["note"]),
+           "%s 三键齐全且有 note" % k)
+    for k in STAGES[len(DONE_STAGES):]:
+        v = st[k]
+        ck(v["done"] is False, "%s done=False" % k)
+        ck(v["blocked_by"] == BLOCKER_BODY_CODEC, "%s blocked_by 正确" % k,
+           v["blocked_by"])
+        ck(set(v) == {"done", "blocked_by", "note"} and bool(v["note"]),
+           "%s 三键齐全且有 note" % k)
+
+    # ---- 2) 合成 EX 能被 analyze 正确定位 ----
+    raw = _mk("ex4", fmt=4, build=2425)
+    a = analyze(raw)
+    ck(a["kind"] == "ex4", "合成 EX4 → kind=ex4")
+    ck(a["format_version"] == 4, "format_version=4", a["format_version"])
+    ck(a["header_version"] == 113, "header_version=113", a["header_version"])
+    ck(a["build"] == 2425, "build=2425", a["build"])
+    ck(a["codepage"] == 1252, "codepage=1252", a["codepage"])
+    ck(a["body_offset"] == 0x2D8, "body_offset=0x2D8", hex(a["body_offset"]))
+    ck(a["body_offset"] == mql_header.HEADER_SIZE,
+       "body_offset == mql_header.HEADER_SIZE")
+    ck(a["body_size"] == len(raw) - 0x2D8, "body_size=len-0x2D8", a["body_size"])
+    ck(a["body_head_hex"] == raw[0x2D8:0x2D8 + _HEAD_HEX_LEN].hex(),
+       "体起始 16 字节 hex 一致", a["body_head_hex"])
+    ck(a["codec_guess"] == "unknown", "codec_guess 默认 unknown", a["codec_guess"])
+    ck(a["codec_guess"] in CODEC_CANDIDATES, "codec_guess 属于候选集")
+    ck(a["codec_candidates"] == list(CODEC_CANDIDATES), "候选集原文一致")
+    ck(a["blocked_by"] == BLOCKER_BODY_CODEC, "analyze 报出阻塞点", a["blocked_by"])
+    ck(a["stages_done"] == list(DONE_STAGES), "analyze 报出已完成阶段")
+    e5 = analyze(_mk("ex5", build=6230))
+    ck(e5["kind"] == "ex5" and e5["build"] == 6230, "合成 EX5 kind/build")
+    ck(e5["body_offset"] == 0x2D8, "合成 EX5 body_offset=0x2D8")
+
+    # ---- 3) decode_body 必抛，消息含「体」与「证据」 ----
+    for kw in ({}, {"method": "unknown"}, {"method": "aes_ecb"},
+               {"method": "custom_block", "key": b"k" * 16},
+               {"method": "stream", "key": b"k" * 32},
+               {"method": "totally_made_up"}):
+        label = "空参" if not kw else "+".join("%s=%s" % (
+            k, v if not isinstance(v, bytes) else "<%dB>" % len(v))
+            for k, v in sorted(kw.items()))
+        try:
+            ret = decode_body(raw, **kw)
+        except MqlDecodeError as ex:
+            msg = str(ex)
+            ck("体" in msg and "证据" in msg, "decode_body 抛 MqlDecodeError（%s）" % label,
+               "len=%d" % len(msg))
+            ck(msg.count("体编码方式未确定") >= 1, "  消息点明「体编码方式未确定」（%s）" % label)
+        else:
+            raise AssertionError("FAIL: decode_body(%s) 居然返回了 %r" % (label, ret))
+    try:
+        decode_body(raw, method="aes_ecb", key=b"k" * 16)
+    except MqlDecodeError as ex:
+        ck("16 字节密钥材料" in str(ex) and "k" * 8 not in str(ex).replace(
+            "字节", ""), "消息只报密钥长度，不回显密钥内容")
+    else:
+        raise AssertionError("FAIL: 带 key 时 decode_body 未抛")
+
+    # ---- 4) recover_strings 只取头部三个槽 ----
+    ss = recover_strings(raw)
+    ck([x["field"] for x in ss] == ["description", "link", "program_version"],
+       "三个槽按顺序返回", len(ss))
+    ck(ss[0]["text"] == "trader.lifestyle", "描述文本", ss[0]["text"])
+    ck(ss[1]["text"].startswith("https://"), "链接文本", ss[1]["text"])
+    ck(ss[2]["text"] == "1.00", "版本号文本", ss[2]["text"])
+    ck([x["offset"] for x in ss]
+       == [mql_header.OFF_DESCRIPTION, mql_header.OFF_LINK,
+           mql_header.OFF_VERSION], "槽位偏移正确")
+    ck(all(x["source"] == "header_slot" for x in ss), "全部标注 header_slot 来源")
+    ck(recover_strings(_mk("ex5", desc=None, link=None, ver=None)) == [],
+       "全空槽返回空列表")
+    ck(recover_strings(b"") == [], "空数据返回空列表")
+
+    # ---- 5) emit_mql 必抛 NotImplementedError ----
+    try:
+        emit_mql(raw)
+    except NotImplementedError as ex:
+        m = str(ex)
+        ck("emit_mql" in m and "decode_bytecode" in m,
+           "emit_mql 抛 NotImplementedError 并点出依赖阶段")
+    else:
+        raise AssertionError("FAIL: emit_mql 未抛 NotImplementedError")
+
+    # ---- 6) 垃圾输入不崩 ----
+    for label, junk in (("空", b""), ("3 字节", b"EX5"), ("短-19", b"EX-" + b"\x00" * 16),
+                        ("随机", bytes(range(256)) * 2), ("全零", b"\x00" * 64)):
+        g = analyze(junk)
+        ck(g["kind"] is None, "垃圾输入 %s → kind=None" % label)
+        ck(g["body_offset"] is None and g["body_size"] is None,
+           "垃圾输入 %s 无体位置" % label)
+        ck(g["codec_guess"] is None, "垃圾输入 %s codec_guess=None" % label)
+        ck(recover_strings(junk) == [], "垃圾输入 %s recover_strings=[]" % label)
+        txt = report(junk)
+        ck("无法识别" in txt, "垃圾输入 %s report 报无法识别" % label)
+
+    # ---- 7) report 三段小标题 ----
+    txt = report(raw)
+    ck(all(h in txt for h in ("已确定", "待确定", "缺什么证据")),
+       "report 三段小标题齐全")
+    ck(BLOCKER_BODY_CODEC in txt, "report 点出阻塞点")
+    ck("trader.lifestyle" in txt, "report 含已提取的描述")
+    ck(str(a["body_size"]) in txt and ("0x%X" % a["body_offset"]) in txt,
+       "report 含体长与体起点")
+    ck("无法识别" not in txt, "合规样本不误报无法识别")
+    gtxt = report(b"")
+    ck(all(h in gtxt for h in ("已确定", "待确定", "缺什么证据")),
+       "垃圾输入 report 也有三段")
+
+    # ---- 8) STAGES 与 stage_status()/证据表一致 ----
+    ck(STAGES == tuple(stage_status().keys()), "STAGES 顺序 == stage_status() 键顺序")
+    ck(STAGES[:len(DONE_STAGES)] == DONE_STAGES, "DONE_STAGES 是 STAGES 前缀")
+    ck(all(s in MISSING_EVIDENCE for s in STAGES[len(DONE_STAGES):]),
+       "每个未完成阶段都有证据清单")
+    ck(all(len(MISSING_EVIDENCE[s]) >= 3 for s in STAGES[len(DONE_STAGES):]),
+       "证据清单每项 ≥3 条")
+    ck(all(isinstance(e, str) and e.strip()
+           for s in STAGES[len(DONE_STAGES):] for e in MISSING_EVIDENCE[s]),
+       "证据条目均为非空字符串")
+    ck(not any(s in MISSING_EVIDENCE for s in DONE_STAGES),
+       "已完成阶段不带证据清单（不制造假缺口）")
+    ck(all((getattr(f, "__doc__") or "").strip()
+           for f in (stage_status, analyze, decode_body, recover_strings,
+                     emit_mql, report)),
+       "每个公开函数都有 docstring（若被 % 格式化会变成 None）")
+
+    print("-" * 70)
+    print("自检 %d 项通过" % ok)
+    print("-" * 70)
+    return ok
+
+
+if __name__ == "__main__":
+    import sys
+    try:
+        _selftest()
+    except AssertionError as e:
+        print("\n[FAIL] %s" % e)
+        sys.exit(1)

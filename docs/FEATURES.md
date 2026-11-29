@@ -18,7 +18,7 @@
 |---|:---:|:---:|---|
 | RAW / DD / IMG / BIN | ✅ | **[*]** | `image.Image` |
 | E01 / Ex01（EWF） | ✅ | **[*]** | `image.Image` + `ewf` + `ewf_external` |
-| EX4 / EX5（MetaTrader MQL 程序） | ✅ | **[~]** | `mql` 聚合 + 9 模块（含 `mql_header`）。**179 个真实样本核实**：魔数 `EX-`/`EX5`、格式版本、build、代码页 1252、**描述@0xA8 / 链接@0x1A8 / 版本号@0x2A8（100%）**、**头部 0x2D8**；IOC 走白名单。**未做：体内分段、压缩·加密方案、编译时间戳、opcode 真名(0)、反编译** |
+| EX4 / EX5（MetaTrader MQL 程序） | ✅ | **[~]** | `mql` 聚合 + `mql_header`。**179 个真实样本**：魔数/格式/build/代码页 1252/描述@0xA8/链接@0x1A8/版本号@0x2A8(100%)、属性区 0x2D8、**载荷 0x2E8**；资源清单 156B 定长表（明文名）。**未做：体解码（非 ECB/无周期/非标准压缩流/zlib 压不动）、体内字符串(0 命中)、opcode 真名(0)、反编译** |
 | VMDK（拆分/单文件） | ✅ | **[*]** | `ext/ans_c02vm2.py`、`ext/webvm3_dev.py` |
 | VHD / VHDX | ✅ | **[*]** | `vhdx`（VHD 双页脚+`cxsparse`+BAT+位图，fixed/dynamic/differencing；VHDX 双头与双区域表 CRC-32C、元数据 6 项、BAT 位域；**差分父盘链只解析不合并**，不做 log 重放） |
 | QCOW2 | ✅ | **[*]** | `vdisk.Qcow2`（v2/v3） |

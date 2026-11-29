@@ -81,7 +81,11 @@ OFF_VERSION = 0x2A8         # 程序版本号，如 "1.00"                 78/78
 SLOT_DESCRIPTION = 256
 SLOT_LINK = 256
 SLOT_VERSION = 48
-HEADER_SIZE = 0x2D8         # 0x2B8~0x2D8 在 179/179 个文件里全零 ⇒ 头部到此为止
+HEADER_SIZE = 0x2D8         # 属性区结束；0x2B8~0x2D8 在 179/179 个文件里全零
+# 179/179：真实头数据止于 0x2AE，0x2AE~0x2E8 共 57 字节零填充；
+# 0x2D8~0x2E8 恰好 16 字节全零（176 个文件恰好 16，3 个 17）⇒ **载荷起点 = 0x2E8**
+# 注意：有 3 个文件在 0x2E8 处字节为 0x00，所以「首个非零字节」不能当起点，必须写死。
+BODY_START = 0x2E8
 _BODY_TAIL_ZERO = (0x2B8, 0x2D8)
 
 SAMPLE_COUNT = {"ex4": 77, "ex5": 101}
@@ -194,8 +198,8 @@ def analyze(data):
     out["link"] = _utf16_field(data, OFF_LINK, SLOT_LINK)
     out["program_version"] = _utf16_field(data, OFF_VERSION, SLOT_VERSION)
     if len(data) >= HEADER_SIZE:
-        out["body_offset"] = HEADER_SIZE
-        out["body_size"] = len(data) - HEADER_SIZE
+        out["body_offset"] = BODY_START
+        out["body_size"] = len(data) - BODY_START
         if data[_BODY_TAIL_ZERO[0]:_BODY_TAIL_ZERO[1]] != b"\x00" * (
                 _BODY_TAIL_ZERO[1] - _BODY_TAIL_ZERO[0]):
             out["notes"].append(
@@ -327,8 +331,8 @@ def _selftest():
     ck(f["description"] == "trader.lifestyle", "描述 @0xA8", f["description"])
     ck(f["link"].startswith("https://"), "链接 @0x1A8", f["link"])
     ck(f["program_version"] == "1.09", "版本号 @0x2A8", f["program_version"])
-    ck(f["body_offset"] == 0x2D8, "body_offset=0x2D8", f["body_offset"])
-    ck(f["body_size"] == len(_mk("ex4")) - 0x2D8, "body_size 正确", f["body_size"])
+    ck(f["body_offset"] == 0x2E8, "body_offset=0x2E8", f["body_offset"])
+    ck(f["body_size"] == len(_mk("ex4")) - 0x2E8, "body_size 正确", f["body_size"])
     ck(OFF_DESCRIPTION + SLOT_DESCRIPTION == OFF_LINK, "槽位等距 0xA8→0x1A8")
     ck(OFF_LINK + SLOT_LINK == OFF_VERSION, "槽位等距 0x1A8→0x2A8")
 
