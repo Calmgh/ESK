@@ -51,6 +51,7 @@ __all__ = [
     "vhdx",
     "autodetect",
     "mql",
+    "mql_dyn",
     "x64lift",
     "mql_emit",
     "mql_exec",
@@ -170,6 +171,7 @@ MODULE_DOC = {
     "mql_exec": "执行期代码页定位（(池串VA&~0xFFF)-0x1000 + 七判据逐条明细）",
     "mql_emit": "MQL 风格源码骨架（全注释占位；明确声明非反编译输出）",
     "x64lift": "原生 x64 镜像语义还原骨架（函数/基本块/调用图/伪代码；capstone 为可选依赖，缺失时抛错不静默）",
+    "mql_dyn": "动态调试最小面（find/image_base/read_at/patch_byte/restore_byte；写内存须 finally 复原）",
 }
 
 

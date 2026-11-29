@@ -1959,6 +1959,46 @@ R3 代码页当源文件编码、R4 `bb_bg.bmp` 当锚点、R5 代码镜像「�
 `mql_resource` 73 项、`mql_gtcheck` 7 项；`selftest_new` 45 项；
 `selftest_all` 全量纳入后须 0 失败。
 
+## [1.7.34] - 2026-11-29
+
+### 新增 `mkit/mql_dyn.py`：动态调试最小面（授权后新增）
+
+负责人授权动态调试后新增。**只做 6 个函数**（`__all__` 恰 6 项），刻意不扩张：
+
+| 函数 | 作用 |
+|---|---|
+| `MqlDynError(ValueError)` | 统一错误（带 `GetLastError` 原文） |
+| `find_mt_process()` | **复用** `mql_load.list_mt_processes()`，筛 `metaeditor`/`terminal64` |
+| `image_base(pid, module)` | Toolhelp32 模块快照取基址（ASLR 后必须运行期读） |
+| `read_at(pid, va, n)` | `OpenProcess(VM_READ\|QUERY)` + `ReadProcessMemory` |
+| `patch_byte(pid, va, new)` | **先读原字节再写**，返回 `{va, orig, new, restored: False}` |
+| `restore_byte(pid, va, orig)` | 写回原字节 |
+
+**写内存须在 `finally` 里复原** —— 这条写进了两个函数的 docstring，并有一条专门自检
+（「patch 后中途 raise → finally 复原」）。实测复原证据：
+
+```
+before        = b'ABCDEFGH'
+patched_read  = b'\xccBCDEFGH'      # 首字节 0xCC
+after restore = b'ABCDEFGH'         # 逐字节相等
+```
+
+#### 纠正一处 ABI 错误（任务书写错的）
+
+任务书说 `MODULEENTRY32W` 的 `szModule` 在偏移 `0x20` —— **实际 `0x20` 是 `modBaseSize`，
+`szModule` 在 `0x30`**。若照字面硬编码会「把模块大小当模块名」。实现改用 `ctypes.Structure`
+按真实 ABI 自动对齐，未硬编码。旁证：`image_base(自身, 'python.exe')` 与
+`'python311.dll'` 均取到正确基址，查无模块时抛 `MqlDynError`。
+
+#### 未做（刻意留给后续）
+
+`set_sw_breakpoint` / `wait_debug_event` / `dump_function` / 反汇编 —— 本轮只要最小面跑通。
+
+### 验证
+
+`mql_dyn` 自检 6 项全过（含平台守卫、无进程跳过、自身标记读回、patch/restore 逐字节复原、
+异常路径复原、非法 pid/va 各 2 例）；`selftest_all` 0 失败。
+
 ## [1.7.33] - 2026-11-29
 
 ### 新增 `mkit/x64lift.py`：原生 x64 镜像的语义还原骨架（授权后新路线）

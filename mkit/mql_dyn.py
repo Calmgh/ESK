@@ -23,13 +23,12 @@
 内存注入（OpenProcess / ReadProcessMemory / WriteProcessMemory / DebugActiveProcess）。
 本模块只做到 ReadProcessMemory / WriteProcessMemory 的原子原语，不碰真实 MT 也可自测。
 
-依赖：仅 stdlib（ctypes / os / sys / struct），复用 mkt.mql_load 的 kernel32 绑定与错误
+依赖：仅 stdlib（ctypes / os / sys），复用 mkit.mql_load 的 kernel32 绑定与错误
 格式化工具，不重复加载 DLL、不另立一套错误文本。
 """
 
 import ctypes
 import os
-import struct
 import sys
 
 # 复用 mql_load 的进程枚举与 kernel32 绑定/错误工具。
