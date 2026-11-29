@@ -18,7 +18,7 @@
 |---|:---:|:---:|---|
 | RAW / DD / IMG / BIN | ✅ | **[*]** | `image.Image` |
 | E01 / Ex01（EWF） | ✅ | **[*]** | `image.Image` + `ewf` + `ewf_external` |
-| EX4 / EX5（MetaTrader MQL 程序） | ✅ | **[~]** | 10 个 `mql_*` 模块：**头部/资源表/串池/运行时取池/代码页定位/GT 验收** 均经真实样本核实（179 样本 + 198 次编译 + 99 次同源编译）。**明确不可达**：体解码（静态判死：`.rdata` 821 槽 RVA 混淆表 + 逐函数内联解密）、**MQL VM 字节码（目标物不存在：build 6361 装入即 JIT 成原生 x64）**、**可读 MQ5 源码（符号表编译后不存在）**。详见 `docs/MQL_FINDINGS.md` |
+| EX4 / EX5（MetaTrader MQL 程序） | ✅ | **[~]** | 10 个 `mql_*` 模块：**头部/资源表/串池/代码页定位/GT 验收** 均经真实样本核实；**运行时取池 `mql_load` 已实盘复验通过**（TL 494/副本、jaccard 0.915、1.8–2.1s；GT 20/20）（179 样本 + 198 次编译 + 99 次同源编译）。**明确不可达**：体解码（静态判死：`.rdata` 821 槽 RVA 混淆表 + 逐函数内联解密）、**MQL VM 字节码（目标物不存在：build 6361 装入即 JIT 成原生 x64）**、**可读 MQ5 源码（符号表编译后不存在）**。详见 `docs/MQL_FINDINGS.md` |
 | VMDK（拆分/单文件） | ✅ | **[*]** | `ext/ans_c02vm2.py`、`ext/webvm3_dev.py` |
 | VHD / VHDX | ✅ | **[*]** | `vhdx`（VHD 双页脚+`cxsparse`+BAT+位图，fixed/dynamic/differencing；VHDX 双头与双区域表 CRC-32C、元数据 6 项、BAT 位域；**差分父盘链只解析不合并**，不做 log 重放） |
 | QCOW2 | ✅ | **[*]** | `vdisk.Qcow2`（v2/v3） |

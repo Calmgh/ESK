@@ -1959,4 +1959,56 @@ R3 代码页当源文件编码、R4 `bb_bg.bmp` 当锚点、R5 代码镜像「�
 `mql_resource` 73 项、`mql_gtcheck` 7 项；`selftest_new` 45 项；
 `selftest_all` 全量纳入后须 0 失败。
 
+## [1.7.29] - 2026-11-29
+
+### `mql_load` 实盘复验通过（唯一一个离线判据 → 真实环境闭环的模块）
+
+用 shipped 默认参数（`CANDIDATE_STEP=2`、`only_private=True`，**零 monkeypatch**）在真实
+`terminal64` 上跑 **5 次**（TL 商业 EA 3 次 / GT 脚本 2 次），`OpenProcess(VM_READ|QUERY)`
+**5/5 err=0**。
+
+#### 四项判据（旧 → 新）
+
+| 判据 | 旧 | 新 | 判 |
+|---|---|---|---|
+| TL 池覆盖（目标 ~456/456） | align16：11/1 条、真链 0；align2 monkeypatch：456/456 | **每副本 491→494 单链**；离线同字节复算 R=466 → L=494、**R_missing=0** | 达标（高于目标） |
+| GT 脚本池（目标 20/20） | 默认 **0/20** | **20/20 ×2**，`only_ref=0` | 达标 |
+| `unreadable_regions`（预期 28–30） | 28–30 | TL 30/31/31、GT 29/29，`read_failures=0` | 上界 +1，已归因 |
+| `evidence` | 全 `partial`、`verified=0` | **仍 `partial`、`verified=0`（5/5）** | 口径未放宽 |
+
+#### 数字对照
+
+- TL distinct：**72（旧默认）→ 504/504/505**（38 条含 `\t\r\n` 的多行串已回）
+- TL 与参考池 **jaccard 0.9154 / 0.9154 / 0.9136**（旧 align2 为 0.699，旧默认为 0–2 条）
+- TL 对 dump 全量池：**494/512 = 0.9464**
+- `scan_process.pools`：21 → **982**；`harvest.pools`：518 → **1074**
+- 扫描量：388 MB → **173 MB**（`only_private` 挡掉 417 个 `MEM_IMAGE` 区）
+- 耗时：6.2 s（旧默认）/ 30.3 s（旧 align2） → **1.8–2.1 s**
+
+#### 两处差异逐条查清（不是靠解释糊过去）
+
+1. **`only_ref` 4 条**：`0ࣙƷ`、`⌥ঀ` 是低信号假串（`harvest.py` 收、新判据拒）；
+   `TL Copy Matrix Pro`、`SENDER 0 broadcasting · ` 是**上一实例的运行时渲染串**，
+   本实例只有模板 `TL Copy Matrix Pro v1.00` / `SENDER %I64d broadcasting · %s`
+   ⇒ 进程状态差异，不是漏读。
+2. **`unreadable` 31 从哪来**：只读探针证明 `PAGE_GUARD` 区 = 30，**全部 MEM_PRIVATE**
+   （每区 `+0x3000` 栈保护页），**非保护区首屏读失败 = 0** ⇒ `unreadable` 100% 是私有
+   保护页；30↔31 是同一进程相隔 ~2 s 采样时栈保护页数量的抖动。
+   **`verified` 的 `unreadable_regions==0` 硬条件原样保留**，因此 `evidence` 仍是 `partial`。
+
+#### 硬约束核验
+
+ESK 下 20:19 之后**无任何文件 mtime 变化**；`mql_load.py` 仍为 20:15:33 / 78,658 B；
+`__pycache__` 目录数 **0**；未 commit；目标进程只读（无 `WriteProcessMemory` /
+`CreateRemoteThread` / hook / 注入）；`stdlib + ctypes`、不联网。
+
+### 这条为什么值得单独记一笔
+
+上一版 `mql_load` 是**离线自检 8 项全过、实盘一条真池都测不到**（与参考池 distinct 交集 0）。
+根因是「记录头 16 字节对齐」这条判据在**进程内存里不成立**：池两块堆副本里 `type=2` 的
+`pos%16` 分别是 ≡4（466/466）与 ≡0（466/466），而旧实现只枚举 16 的倍数 ⇒ 0/466 通过。
+
+这正是本项目反复出现的模式：**离线/合成样本通过 ≠ 真实环境可用**。
+`mql_load` 是第一个把这个缺口真正补上的模块。
+
 
