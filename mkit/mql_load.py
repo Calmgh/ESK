@@ -9,7 +9,8 @@
 本模块只负责「把进程内存读出来、把可读区枚举出来、把字节交给池解码器」。
 **池记录本身的解码不在本模块**，全部复用 `mkit.mql_pool`：
   · `find_form_a`  —— 形态 A（`[u32 X][u32 0][u32 type=2][u32 count][UTF-16LE]`，
-    记录头 16B 对齐、`u32(header+4) == 0` 恒成立）的候选条目原始解出，
+    `u32(header+4) == 0` 恒成立；注意真实终端的记录头**并非固定 16B 对齐**，
+    见下方「三处修正」①）的候选条目原始解出；
     `scan_process` 用它把命中坐标换算回「进程内绝对地址」；
   · `analyze`      —— A + B 汇总入口，`scan_process` / `harvest` 用它出
     `total_entries` / `texts` / `notes`。
@@ -26,11 +27,45 @@
    B 每串一个 **0x518(1304) 定长对象**：1KB 内联 UTF-16 缓冲 + `+0x400` 元数据
      + `+0x410` 程序名串。**形态 B 本模块尚未实现识别**（见「不实现」第 6 条），
      `0x518` 仅作为常量 `FORM_B_OBJ_SIZE` 保留，任何返回值里都不会为它伪造命中。
-3. 记录头 16B 对齐；条目间空隙 14~112 字节（`mql_pool` 的 `DEFAULT_MAX_GAP=256`
-   已覆盖该区间，本模块不改它的默认值，只把 `max_gap` 透传出去）。
+3. 记录头**不固定 16B 对齐**：真实 terminal64 实测记录头 ≡12/≡8（mod 16），
+   条目间空隙 14~112 字节（`mql_pool` 的 `DEFAULT_MAX_GAP=256` 已覆盖该区间，
+   本模块不改它的默认值，只把 `max_gap` 透传出去）。候选枚举因此按 2 字节步进
+   （`CANDIDATE_STEP`），16 对齐只作加分证据（详见下方「三处修正」①）。
 4. 只读扫描即可，无需注入 —— 全程只调用
    `OpenProcess(PROCESS_VM_READ|PROCESS_QUERY_INFORMATION)` + `VirtualQueryEx`
    + `ReadProcessMemory`，不往目标进程写一个字节。
+
+真实 terminal64 跑机实测后的三处修正（本模块据此落地）
+------------------------------------------------------
+（数字均来自真实终端实测；本模块只按数据改逻辑，**未**在实盘复验。）
+
+① **固定 16 字节对齐是错的**。进程内存里池的两块堆副本：`type=2` dword 的
+   `pos % 16` 在副本 A 为 466/466 ≡ 4、副本 B 为 466/466 ≡ 0（对应记录头
+   ≡ 12 / ≡ 8）。旧实现只枚举「区内偏移为 16 的倍数」并要求整段 16 对齐，
+   于是 0/466 命中。现改为候选步进 `CANDIDATE_STEP = 2`（UTF-16 天然 2 字节
+   对齐），链判据仍只看「相邻记录间隙 ≤ `POOL_MAX_GAP`」，**不再要求 16 对齐**；
+   16 对齐只作为加分证据（写入 notes 命中计数），不是硬门槛。参照实测：
+   align=2 时 TL 456/456、428/466 与参考一致（jaccard 0.699），GT 脚本池 20/20。
+
+② `is_plausible_text` 禁控制字符会漏串。旧判据把 `\t\r\n` 一并当控制字符拒绝，
+   会漏掉每副本 **38** 条多行模板串（如 `Local MT5 -> MT5 trade copier.\n…`）。
+   池里确实存在含换行的模板串，所以本模块在判定时允许 `\t`(0x09)/`\r`(0x0D)/
+   `\n`(0x0A)，其余仍要求可打印、仍禁其它 `< 0x20` 与 `0x7F`、仍禁孤立代理码元
+   与 U+FFFE/U+FFFF。因为不能改 `mql_pool`，这里保留对
+   `mql_pool.is_plausible_text` 的调用（复用契约不破），仅在它因换行拒绝时用
+   本地放宽判据 `_is_plausible_pool_text` 复核 —— 两条判据除 `\t\r\n` 外完全一致。
+
+③ **无 Type 过滤会灌入 UI 假串**。44.6MB 的 `MEM_MAPPED` 区贡献了 3960 条
+   MT5 UI 假串（占某次 5008 条的 79%）。现 `scan_process` / `harvest` 增加
+   `only_private=True` 默认参数：只扫 `MEM_PRIVATE` 且 `protect` 不含
+   `PAGE_GUARD` 的区；返回里给 `regions_by_type` 统计。`only_private=False`
+   时行为回到旧版（全类型扫），并会在 `notes` 里警告噪声。
+
+④ `evidence` 分级口径（不为了让分级好看而改）。真实终端每次有 28–30 个区
+   「声明可读但首屏 `ReadProcessMemory` 失败」（PAGE_GUARD / 换出 / 驱动映射），
+   这些区继续**排除在 `scanned_bytes` 之外**，并新增 `unreadable_regions`
+   如实记账。`verified` 的判定显式要求「零未读区」（`unreadable_regions == 0`）
+   且零失败切片；真实终端上通常达不到，落到 `partial` 是正常结果、不是缺陷。
 
 API
 ---
@@ -42,21 +77,32 @@ API
     属于 `PAGE_READONLY/PAGE_READWRITE/PAGE_WRITECOPY/PAGE_EXECUTE_READ/
     PAGE_EXECUTE_READWRITE/PAGE_EXECUTE_WRITECOPY`）。`PAGE_NOACCESS` 与
     `PAGE_EXECUTE`（不可读）不进结果，即便页大小大于 0。
-· `scan_process(pid, needles=None, max_region=8<<20) -> dict`
-    `{pid, scanned_bytes, regions, pools, hits, notes}`。
+· `scan_process(pid, needles=None, max_region=8<<20, max_gap=None,
+  min_entries=None, only_private=True, candidate_step=CANDIDATE_STEP) -> dict`
+    `{pid, scanned_bytes, regions, pools, hits, notes, regions_by_type,
+      skipped_regions, read_failures, unreadable_regions}`。
     · 给了 `needles`：在这些可读区里搜 ASCII / UTF-16LE / UTF-16LE-BE 字面量，
       `hits` 为 `[{needle, encoding, address, offset, region_base, region_size}]`，
       `pools` 为 0（不做结构识别）。
-    · 没给 `needles`：纯结构识别，每区喂 `analyze`，`pools` 为命中条目总数，
+    · 没给 `needles`：纯结构识别（`_region_entries` 按 `candidate_step` 预筛候选，
+      字段/链判据全部取自 `mql_pool`），`pools` 为命中条目总数，
       `hits` 为 `[{text, form, address, char_count, region_base, region_size}]`，
       `address` 是文本在目标进程里的绝对地址（区基址 + mql_pool 报的偏移）。
     · 单个区超过 `max_region` 时按 `max_region` 切片读取，切好的片交给
       `analyze`；单个区读取失败记进 `notes` 继续，不整体中断。
     · 首屏就 `ReadProcessMemory` 失败的区（保护区 / 已换出页 / 驱动映射）单独
       记账并跳过，**不计入 `scanned_bytes`** —— 「没读到」不能被写成「扫过了」。
-      该计数额外以 `skipped_regions` / `read_failures` 两个键带出（任务要求的
-      6 个键之外，纯附加）。
-· `harvest(pid) -> {pid, entries, texts, pools, scanned_bytes, notes, evidence}`
+      该计数以 `skipped_regions` / `read_failures` / `unreadable_regions` 带出：
+      `unreadable_regions` 就是「声明可读但首屏读不动」的区数（与
+      `skipped_regions` 同值，取更直白的名字）。
+    · `only_private=True`（默认）只扫 `MEM_PRIVATE` 且 `protect` 不含
+      `PAGE_GUARD` 的区，避免 `MEM_MAPPED` 的 UI 假串灌入；`regions_by_type`
+      统计枚举到的全部可读区按类型分布（`MEM_PRIVATE`/`MEM_MAPPED`/
+      `MEM_IMAGE`/其它）。`only_private=False` 退回全类型扫，并在 `notes` 告警。
+· `harvest(pid, max_region=8<<20, max_gap=None, only_private=True,
+  candidate_step=CANDIDATE_STEP)`
+    `-> {pid, entries, texts, pools, scanned_bytes, notes, evidence,
+        regions_by_type, unreadable_regions}`
     纯结构识别、零已知明文（`needles` 恒为 None），默认 `min_entries=1`
     并做跨区文本去重 —— 目标就是「池条目数 + 文本列表」。
     额外给 `evidence` 分级（`none` / `weak` / `verified` / `partial`）：
@@ -134,6 +180,7 @@ __all__ = [
     "FORM_B_OBJ_SIZE",
     "MT_PROCESS_HINTS",
     "DEFAULT_MAX_REGION",
+    "CANDIDATE_STEP",
     "list_mt_processes",
     "iter_readable_regions",
     "scan_process",
@@ -153,6 +200,12 @@ MT_PROCESS_HINTS = ("terminal64", "metatester64", "metaeditor")
 
 # 单次 ReadProcessMemory 的上限（默认 8MB）；更大区域按此切片
 DEFAULT_MAX_REGION = 8 << 20
+
+# 候选记录头步进（字节）。真实 terminal64 实测：type=2 dword 的 pos%16 在两块
+# 堆副本里分别 ≡4 / ≡0（记录头 ≡12 / ≡8），固定 16 对齐会 0/466 全漏。UTF-16
+# 文本天然 2 字节对齐，故按 2 字节枚举候选；16 对齐只作加分证据，不再硬性要求。
+# 实测 align=2 时 TL 456/456、GT 脚本池 20/20。可配（设 1 即逐字节）。
+CANDIDATE_STEP = 2
 
 # 单次 ReadProcessMemory 的最小切片，防止 max_region 传得太小把请求切爆
 _MIN_SLICE = 0x1000
@@ -177,6 +230,24 @@ PROCESS_QUERY_INFORMATION = 0x0400
 
 # ---- 内存状态 ----
 MEM_COMMIT = 0x1000
+
+# ---- 内存类型（MEMORY_BASIC_INFORMATION.Type）----
+MEM_IMAGE = 0x1000000
+MEM_MAPPED = 0x40000
+MEM_PRIVATE = 0x20000
+
+# 类型值 → 人类可读标签（regions_by_type 统计用）
+_TYPE_LABELS = {
+    0: "MEM_FREE",
+    MEM_IMAGE: "MEM_IMAGE",
+    MEM_MAPPED: "MEM_MAPPED",
+    MEM_PRIVATE: "MEM_PRIVATE",
+}
+
+
+def _type_label(value):
+    """内存类型数值 → 标签；未知值也不丢，给成 MEM_<hex>。"""
+    return _TYPE_LABELS.get(int(value or 0), "MEM_%X" % int(value or 0))
 
 # ---- 页面保护标志 ----
 PAGE_NOACCESS = 0x01
@@ -443,6 +514,62 @@ def _is_readable(protect):
     return bool(pure & _READABLE_PROTECT)
 
 
+# 池里确实存在含换行的多行模板串（真实终端实测每副本漏掉 38 条，例如
+# `Local MT5 -> MT5 trade copier.\n…`）。mql_pool.is_plausible_text 把 \t\r\n
+# 当控制字符拒掉，会把这些串整条漏掉；又不能改 mql_pool，所以这里给出一个
+# 「除 \t\r\n 外完全相同」的放宽判据用于复核。允许的不可打印字符只有
+# TAB / CR / LF，其余 <0x20、0x7F、孤立代理码元、U+FFFE/U+FFFF 一律拒绝。
+_ALLOWED_WS = frozenset(("\t", "\r", "\n"))
+
+
+def _is_plausible_pool_text(s, min_len=1):
+    """同 `mql_pool.is_plausible_text`，但额外允许 `\\t`/`\\r`/`\\n`。
+
+    理由见上：池里确有含换行的模板串。除这三个空白控制字符外，判据与
+    mql_pool 完全一致（拒绝其它控制字符、孤立代理、U+FFFE/U+FFFF，且至少
+    含 1 个强信号字符）。这是一个**兼容补丁**，不是另立一套文本判据。
+    """
+    if not isinstance(s, str):
+        return False
+    if min_len < 1:
+        min_len = 1
+    if len(s) < min_len:
+        return False
+
+    signal = False
+    for ch in s:
+        o = ord(ch)
+        if o < 0x20 or o == 0x7F:
+            if ch in _ALLOWED_WS:
+                continue
+            return False
+        if 0xD800 <= o <= 0xDFFF:
+            return False
+        if 0xFFFE <= o <= 0xFFFF:
+            return False
+        if 0x20 <= o <= 0x7E:
+            signal = True
+        elif o >= 0xA0:
+            signal = True
+    return signal
+
+
+def _accept_text(text, min_len=1):
+    """判定一条候选文本是否可当池文本：先走 mql_pool，拒了再用本模块放宽判据复核。
+
+    这样既保留「文本判据归 mql_pool」的复用契约（`mql_pool.is_plausible_text`
+    照旧被真实调用，可被打桩计数），又能把 mql_pool 因换行误拒的多行串捞回来。
+    """
+    pool = _import_mql_pool()
+    try:
+        if pool.is_plausible_text(text, min_len):
+            return True
+    except TypeError:                               # 老签名无 min_len
+        if pool.is_plausible_text(text):
+            return True
+    return _is_plausible_pool_text(text, min_len)
+
+
 def _import_mql_pool():
     """取 mkit.mql_pool 模块对象（池记录解码的唯一实现方）。
 
@@ -533,8 +660,65 @@ def list_mt_processes():
 
 
 # ============================================================
-# iter_readable_regions
+# 区枚举
 # ============================================================
+
+def _enum_regions(handle, pid, label):
+    """用已有句柄枚举「已提交且可读」的区，带 `type` 字段（内部用）。
+
+    这是唯一一次 `VirtualQueryEx` 循环实现；`iter_readable_regions` 与
+    `scan_process` 都走它，保证两者枚举口径一致。yield 的字典含
+    `{base, size, protect, state, type}`；对外公开的
+    `iter_readable_regions` 会剥掉 `type` 以维持既有四键契约。
+    """
+    mbi = _MEMORY_BASIC_INFORMATION()
+    size_of = ctypes.sizeof(_MEMORY_BASIC_INFORMATION)
+    addr = 0
+    first = True
+    regions = []
+    stalls = 0
+
+    while addr <= _USER_ADDR_LIMIT:
+        got = _K32.VirtualQueryEx(
+            handle, ctypes.c_void_p(addr), ctypes.byref(mbi), size_of)
+        if not got:
+            code = _last_error()
+            if first:
+                raise MqlLoadError(
+                    "%s：VirtualQueryEx 在首轮就失败（pid=%d, addr=0x%X），%s"
+                    % (label, pid, addr, _err_text(code)))
+            # 走到末页：ERROR_INVALID_PARAMETER(87) 属正常结束
+            break
+        first = False
+
+        base = mbi.BaseAddress or 0
+        size = int(mbi.RegionSize or 0)
+        if size <= 0:
+            stalls += 1
+            if stalls >= _MAX_STALL:
+                break
+            addr = base + _MIN_SLICE
+            continue
+        stalls = 0
+
+        if mbi.State == MEM_COMMIT and _is_readable(mbi.Protect):
+            regions.append({
+                "base": base,
+                "size": size,
+                "protect": int(mbi.Protect),
+                "state": int(mbi.State),
+                "type": int(mbi.Type or 0),
+            })
+
+        nxt = base + size
+        if nxt <= addr:                              # 防御地址不前进
+            nxt = addr + _MIN_SLICE
+        addr = nxt
+
+    regions.sort(key=lambda r: r["base"])
+    for region in regions:
+        yield region
+
 
 def iter_readable_regions(pid):
     """遍历目标进程里「已提交且可读」的内存区。
@@ -549,57 +733,19 @@ def iter_readable_regions(pid):
       · `Protect` 剥掉 PAGE_GUARD/PAGE_NOCACHE/PAGE_WRITECOMBINE 后必须可读
         （PAGE_NOACCESS 与裸 PAGE_EXECUTE 被排除）；
       · `RegionSize == 0` 的区跳过（向前推进 1 页，防止死循环）。
+    注意：本函数**不按内存类型过滤**（返回所有可读已提交区）；类型过滤只在
+    `scan_process(... only_private=True)` 里做，避免改变本函数的既有契约。
     """
     pid = _check_pid(pid)
     handle = _open_process(pid, "iter_readable_regions")
     try:
-        mbi = _MEMORY_BASIC_INFORMATION()
-        size_of = ctypes.sizeof(_MEMORY_BASIC_INFORMATION)
-        addr = 0
-        first = True
-        regions = []
-        stalls = 0
-
-        while addr <= _USER_ADDR_LIMIT:
-            got = _K32.VirtualQueryEx(
-                handle, ctypes.c_void_p(addr), ctypes.byref(mbi), size_of)
-            if not got:
-                code = _last_error()
-                if first:
-                    raise MqlLoadError(
-                        "iter_readable_regions：VirtualQueryEx 在首轮就失败"
-                        "（pid=%d, addr=0x%X），%s"
-                        % (pid, addr, _err_text(code)))
-                # 走到末页：ERROR_INVALID_PARAMETER(87) 属正常结束
-                break
-            first = False
-
-            base = mbi.BaseAddress or 0
-            size = int(mbi.RegionSize or 0)
-            if size <= 0:
-                stalls += 1
-                if stalls >= _MAX_STALL:
-                    break
-                addr = base + _MIN_SLICE
-                continue
-            stalls = 0
-
-            if mbi.State == MEM_COMMIT and _is_readable(mbi.Protect):
-                regions.append({
-                    "base": base,
-                    "size": size,
-                    "protect": int(mbi.Protect),
-                    "state": int(mbi.State),
-                })
-
-            nxt = base + size
-            if nxt <= addr:                          # 防御地址不前进
-                nxt = addr + _MIN_SLICE
-            addr = nxt
-
-        regions.sort(key=lambda r: r["base"])
-        for region in regions:
-            yield region
+        for region in _enum_regions(handle, pid, "iter_readable_regions"):
+            yield {
+                "base": region["base"],
+                "size": region["size"],
+                "protect": region["protect"],
+                "state": region["state"],
+            }
     finally:
         _close(handle)
 
@@ -737,8 +883,10 @@ def _form_a_record_len(handle, header_addr, window, max_gap, max_chars):
     `POOL_MAX_CHARS` / `is_plausible_text`），本函数只负责把它们应用到
     「进程地址」而不是「字节流偏移」上。理由：拿真实 MT 进程实测时，
     36MB 分成 251 个区逐区喂 `analyze` 要 31 秒，其中绝大部分被
-    `_scan_a_entries` 的逐字节对齐扫描吃掉；先按 16B 对齐 + type/零槽
-    预筛候选，只把「已证明是记录预算」的窗口交给 mql_pool，才是可用的取舍。
+    `_scan_a_entries` 的逐字节对齐扫描吃掉；先按「零槽 + type」预筛候选，
+    只把「已证明是记录预算」的窗口交给 mql_pool，才是可用的取舍。
+
+    **不要求 16 对齐**：真实终端的记录头在 ≡12 / ≡8（mod 16），16 对齐会全漏。
 
     命中返回记录长度（头部 16B + 文本字节数），否则返回 0。
     """
@@ -762,22 +910,58 @@ def _form_a_record_len(handle, header_addr, window, max_gap, max_chars):
         text = raw.decode("utf-16-le")
     except UnicodeDecodeError:
         return 0
-    if not _import_mql_pool().is_plausible_text(text):
+    # 允许 \t\r\n 的兼容判据（见 _accept_text / _is_plausible_pool_text）：
+    # mql_pool 在这里会把含换行的模板串误拒。
+    if not _accept_text(text):
         return 0
     return POOL_A_HEADER_SIZE + text_len
 
 
-def _region_entries(handle, base, blob, max_gap, min_entries, max_chars):
+def _candidate_offsets(blob, step):
+    """产出所有「零槽 + type=2」候选记录头在 blob 内的偏移（升序）。
+
+    先在已读字节上用 C 级 `bytes.find` 找 8 字节模式
+    `00 00 00 00 | 02 00 00 00`（即 `[u32 0][u32 type=2]`，位于记录头 +4），
+    再回退 4 字节得到记录头起点 —— 这是「先读后筛」的本地 O(n) 预筛，避免
+    对整段逐偏移 `ReadProcessMemory`。`step` 决定候选起点必须落在几字节网格
+    上（`CANDIDATE_STEP=2` 即偏移为偶数；设 1 则不限）；16 对齐**不**参与过滤。
+    """
+    if step is None:
+        step = CANDIDATE_STEP
+    try:
+        step = int(step)
+    except (TypeError, ValueError):
+        step = CANDIDATE_STEP
+    if step < 1:
+        step = 1
+
+    pattern = b"\x00\x00\x00\x00" + struct.pack("<I", POOL_TYPE_STRING)
+    n = len(blob)
+    pos = 0
+    while True:
+        idx = blob.find(pattern, pos)
+        if idx < 0:
+            break
+        off = idx - 4
+        if off >= 0 and (step == 1 or off % step == 0):
+            yield off
+        pos = idx + 1
+
+
+def _region_entries(handle, base, blob, max_gap, min_entries, max_chars,
+                    candidate_step=CANDIDATE_STEP):
     """在一个已读出的区里找形态 A 记录链。
 
     两步：
-      1. 候选预筛：区内 16B 对齐位置，读头部 16B，套 mql_pool 的
-         零槽 + type + 字符数 + 可打印性判据；
+      1. 候选预筛：按 `candidate_step`（默认 2 字节网格）在已读字节上找
+         「零槽 + type=2」候选，再回读进程内存套 mql_pool 的字符数 /
+         可打印性判据（含 \t\r\n 兼容复核）；
       2. 成链：相邻候选若「后一条头部起点 - 前一条文本末尾」在
          `[0, max_gap]` 内就连成一条链 —— 空隙上界与链长阈值同样取自
          mql_pool（`POOL_MAX_GAP` / min_entries）的语义，语义方仍是它。
+         **不要求 16 对齐**（真实终端记录头 ≡12/≡8）；16 对齐只作加分统计。
 
-    返回 [{start, end, entries: [{text_offset, char_count, text}]}]；
+    返回 [{start, end, entries: [{text_offset, char_count, text}], aligned}]；
     text_offset 是区内偏移，绝对地址由调用方加 base 换算。
     """
     # 注意：`base` 只能是「该区内 blob 起点对应的绝对地址」。唯一正确的用法是
@@ -786,15 +970,11 @@ def _region_entries(handle, base, blob, max_gap, min_entries, max_chars):
     # 0 条（现场踩过：同一批字节在代理里 0 条、直连却 4 条）。
     cands = []
     n = len(blob)
-    # 候选预筛全在**已读出的字节**上做（零系统调用）：先比零槽和 type 两个
-    # u32，只有过了这一关的偏移才回读进程内存做字符数 / 文本校验。
-    # 现场实测：对一个 22.5MB / 187 区的真实进程，逐偏移 ReadProcessMemory
-    # 是 147 万次调用、8.5 秒；先在本地字节上筛，调用次数降到「候选数」量级。
-    for off in range(0, n - POOL_A_HEADER_SIZE, POOL_RECORD_ALIGN):
-        if blob[off + 4:off + 8] != b"\x00\x00\x00\x00":
-            continue
-        if struct.unpack_from("<I", blob, off + 8)[0] != POOL_TYPE_STRING:
-            continue
+    # 候选预筛全在**已读出的字节**上做（零系统调用）：用 C 级 bytes.find 找出
+    # 所有「零槽 + type=2」位置，再逐个回读进程内存做字符数 / 文本校验。
+    # 旧的 range(0, n, 16) 只枚举 16 的倍数 —— 真实终端记录头 ≡12/≡8，0/466 命中。
+    # 现在按 candidate_step（默认 2）枚举，16 对齐不再参与过滤。
+    for off in _candidate_offsets(blob, candidate_step):
         length = _form_a_record_len(handle, base + off, n - off,
                                     max_gap, max_chars)
         if length:
@@ -828,11 +1008,19 @@ def _region_entries(handle, base, blob, max_gap, min_entries, max_chars):
     if chain:
         out.append(chain)
 
-    return [{
-        "start": c[0]["offset"],
-        "end": c[-1]["text_offset"] + c[-1]["char_count"] * 2,
-        "entries": c,
-    } for c in out if len(c) >= max(1, min_entries)]
+    tables = []
+    for c in out:
+        if len(c) < max(1, min_entries):
+            continue
+        # 16 对齐只作加分统计（不是门槛）：记录头起点能否被 16 整除。
+        aligned = sum(1 for e in c if e["offset"] % POOL_RECORD_ALIGN == 0)
+        tables.append({
+            "start": c[0]["offset"],
+            "end": c[-1]["text_offset"] + c[-1]["char_count"] * 2,
+            "entries": c,
+            "aligned": aligned,
+        })
+    return tables
 
 
 # ============================================================
@@ -840,29 +1028,35 @@ def _region_entries(handle, base, blob, max_gap, min_entries, max_chars):
 # ============================================================
 
 def scan_process(pid, needles=None, max_region=DEFAULT_MAX_REGION,
-                 max_gap=None, min_entries=None):
+                 max_gap=None, min_entries=None, only_private=True,
+                 candidate_step=CANDIDATE_STEP):
     """只读扫描目标进程的可读内存。
 
     :param pid:        进程号
     :param needles:    None → 结构识别（复用 mql_pool）；给出 → 字面量搜索
     :param max_region: 单次 ReadProcessMemory 的最大字节数（默认 8MB）
-    :param max_gap:    透传给 mql_pool.analyze 的链内最大空隙（None = 用其默认）
-    :param min_entries:透传给 mql_pool.analyze 的最小链长（None = 用其默认）
-    :return: {pid, scanned_bytes, regions, pools, hits, notes}
+    :param max_gap:    链内最大空隙（None = 用 mql_pool 的 POOL_MAX_GAP）
+    :param min_entries:最小链长（None = 结构模式用 2）
+    :param only_private: True（默认）只扫 MEM_PRIVATE 且 protect 不含 PAGE_GUARD
+        的区（挡掉 MEM_MAPPED 的 UI 假串）；False 退回全类型扫并在 notes 告警
+    :param candidate_step:候选记录头步进（默认 CANDIDATE_STEP=2）；16 对齐不再硬性要求
+    :return: {pid, scanned_bytes, regions, pools, hits, notes, regions_by_type,
+              skipped_regions, read_failures, unreadable_regions}
     :raises MqlLoadError: 平台不支持 / pid 非法 / 拿不到句柄 / 枚举失败 /
         完全没有可读区
 
     语义约定（重要）：
-      · `regions` 是**成功枚举到的可读区个数**；读失败的切片只记 notes，
-        不影响 `regions` 计数的含义（它是「枚举到」不是「读完」）。
-      · 结构识别模式下 `pools` 是各分片 `analyze` 报的 `total_entries` 之和，
-        跨分片同一条池可能被数两次（分片边界会切断链），`notes` 里会写明。
+      · `regions` 是**成功枚举到的可读区个数**（不因 only_private 过滤而减少，
+        过滤只影响「实际扫描的区」）。
+      · `scanned_bytes` 只累加**首屏读取成功**的区；首屏读不动的区记入
+        `unreadable_regions`（= `skipped_regions`），**不计入** scanned_bytes。
+      · `regions_by_type` 是枚举到的全部可读区按内存类型的计数。
       · 一个可读区都没枚举到 → 抛 MqlLoadError（不能返回空结果冒充「没池」）。
     """
     pid = _check_pid(pid)
     mode = "search" if needles is not None else "structure"
     patterns = _needle_bytestrings(needles) if mode == "search" else []
-    mql_pool = _import_mql_pool()          # 复用一方：判据与兜底解码都在它那儿
+    _import_mql_pool()                     # 复用一方：判据与兜底解码都在它那儿
 
     handle = _open_process(pid, "scan_process")
     notes = []
@@ -873,13 +1067,37 @@ def scan_process(pid, needles=None, max_region=DEFAULT_MAX_REGION,
     table_count = 0
     read_failures = 0
     empty_regions = 0
+    filtered_regions = 0
+    aligned_hits = 0
     skipped = []
+    regions_by_type = {}
 
     try:
-        for region in iter_readable_regions(pid):
+        for region in _enum_regions(handle, pid, "scan_process"):
             region_count += 1
             base = region["base"]
             size = region["size"]
+            rtype = int(region.get("type") or 0)
+            label = _type_label(rtype)
+            regions_by_type[label] = regions_by_type.get(label, 0) + 1
+
+            # ---- Type 过滤（缺陷③）----
+            # 44.6MB 的 MEM_MAPPED 区贡献过 3960 条 MT5 UI 假串。默认只扫
+            # MEM_PRIVATE 且不带 PAGE_GUARD 的区，把这类噪声挡在门外。
+            if only_private:
+                if rtype != MEM_PRIVATE:
+                    # 非私有区（如 MEM_MAPPED）被类型过滤：这是主动不扫，不计入
+                    # unreadable（它不是「读不动」，是「不归属池区」）。
+                    filtered_regions += 1
+                    continue
+                if int(region.get("protect") or 0) & PAGE_GUARD:
+                    # 私有但带 PAGE_GUARD 的区：不扫（按 only_private 约定），
+                    # 但它确实「声明可读却读不到」—— 如实记进 unreadable，避免
+                    # 把真实终端常见的保护区悄悄漏记后误判成 verified。
+                    skipped.append({"base": base, "size": size,
+                                    "reason": "PAGE_GUARD"})
+                    continue
+
             # 受保护区（如 PAGE_GUARD 保护区、已换出的页）会整段读取失败；
             # 先试读首屏，读不动就整区跳过 —— 既不让「保护区」冒充成「池已扫过」，
             # 也省掉几十次无效的 ReadProcessMemory 往返。
@@ -917,15 +1135,15 @@ def scan_process(pid, needles=None, max_region=DEFAULT_MAX_REGION,
             # ---- 结构识别：字段规则 / 判据 / 链阈值全部取自 mql_pool ----
             # 现场实测（真实 MetaTrader 进程）：36MB / 251 个区逐区喂
             # analyze 要 31.1 秒，而读内存只花 1.07 秒 —— 慢的是
-            # _scan_a_entries 的逐字节对齐扫描。所以这里先按 16B 对齐预筛
-            # 候选（_region_entries，判据全部 import 自 mql_pool），再对每个
-            # 「已证明是记录预算」的窗口回读，把结论换算成绝对地址；
-            # analyze 仅在本区没有任何候选时兜底跑一次，确保复用不是装饰。
+            # _scan_a_entries 的逐字节对齐扫描。所以这里先在已读字节上按
+            # candidate_step 预筛候选（_region_entries，判据全部 import 自
+            # mql_pool），再对每个「已证明是记录预算」的窗口回读，把结论换算成
+            # 绝对地址。不再按 16 对齐预筛（真实终端记录头 ≡12/≡8）。
             gap = POOL_MAX_GAP if max_gap is None else int(max_gap)
             want = 2 if min_entries is None else max(1, int(min_entries))
 
             tables = _region_entries(handle, base, blob, gap, want,
-                                     POOL_MAX_CHARS)
+                                     POOL_MAX_CHARS, candidate_step)
             if not tables:
                 # 本区无候选：不再喂 analyze。真实 MT 进程实测 analyze 本身
                 # 约 124ms/区、251 个区就是 31 秒 —— 为了「复用」而把每个空区
@@ -937,6 +1155,7 @@ def scan_process(pid, needles=None, max_region=DEFAULT_MAX_REGION,
 
             table_count += len(tables)
             for table in tables:
+                aligned_hits += int(table.get("aligned") or 0)
                 for entry in table["entries"]:
                     pools += 1
                     hits.append({
@@ -956,17 +1175,37 @@ def scan_process(pid, needles=None, max_region=DEFAULT_MAX_REGION,
             "（进程可能刚退出，或权限不足以查询）；这不等于「没有池」"
             % (pid,))
 
+    type_summary = ", ".join("%s=%d" % (k, regions_by_type[k])
+                             for k in sorted(regions_by_type))
+
     if mode == "structure":
         notes.append(
-            "结构识别模式：%d 个可读区（%d 个无候选）、%d 张池表、%d 条池条目；"
+            "结构识别模式：%d 个可读区（其中 %d 个按 only_private 过滤、"
+            "%d 个无候选）、%d 张池表、%d 条池条目、%d 条 16 对齐（仅加分证据）；"
             "记录判据全部取自 mkit.mql_pool（POOL_A_HEADER_SIZE / "
             "POOL_TYPE_STRING / POOL_MAX_CHARS / is_plausible_text / "
             "POOL_MAX_GAP），本模块只做进程内存采集与地址换算。"
-            % (region_count, empty_regions, table_count, pools))
+            % (region_count, filtered_regions, empty_regions, table_count,
+               pools, aligned_hits))
+        notes.append(
+            "regions_by_type：%s（候选步进 candidate_step=%d，不要求 16 对齐）。"
+            % (type_summary or "无", int(candidate_step)))
+        if only_private:
+            notes.append(
+                "only_private=True：只扫 MEM_PRIVATE 且不含 PAGE_GUARD 的区；"
+                "已按类型过滤 %d 个非私有区（避免 MEM_MAPPED 的 MT5 UI 假串），"
+                "私有 PAGE_GUARD 区记入 unreadable_regions 不扫。"
+                % (filtered_regions,))
+        else:
+            notes.append(
+                "警告：only_private=False，扫全部内存类型 —— MEM_MAPPED 区会灌入"
+                "大量 MT5 UI 假串（实测某次 5008 条里 3960 条来自 44.6MB 映射区），"
+                "结果噪声很高，请结合 is_plausible_text / 成链与人工复核判读。")
         if skipped:
             notes.append(
-                "%d 个区声明可读但首屏 ReadProcessMemory 失败（保护区/已换出页/"
-                "驱动映射等），已跳过且**未计入 scanned_bytes**：%s%s"
+                "%d 个区声明可读但实际读不到（PAGE_GUARD 保护区/已换出页/"
+                "驱动映射，或首屏 ReadProcessMemory 失败），已跳过且**未计入 "
+                "scanned_bytes**（记入 unreadable_regions）：%s%s"
                 % (len(skipped), ", ".join(
                     "0x%X+0x%X" % (s["base"], s["size"]) for s in skipped[:6]),
                    " 等" if len(skipped) > 6 else ""))
@@ -998,11 +1237,15 @@ def scan_process(pid, needles=None, max_region=DEFAULT_MAX_REGION,
         "hits": hits,
         "notes": notes,
         # 附加键（非任务书要求的 6 键之外，给 harvest 做证据分级）：
-        #   skipped_regions  = 声明可读但首屏读不动的区（未计入 scanned_bytes）
-        #   read_failures    = 部分失败的切片数（失败段按 0x00 补齐）
+        #   skipped_regions   = 声明可读但首屏读不动的区（未计入 scanned_bytes）
+        #   read_failures     = 部分失败的切片数（失败段按 0x00 补齐）
+        #   unreadable_regions= 同 skipped_regions，取更直白的名字（缺陷④ 记账）
+        #   regions_by_type   = 枚举到的可读区按内存类型分布（缺陷③ 统计）
         # 真值口径见 harvest() 的 evidence 字段。
         "skipped_regions": len(skipped),
         "read_failures": read_failures,
+        "unreadable_regions": len(skipped),
+        "regions_by_type": regions_by_type,
     }
 
 
@@ -1010,10 +1253,14 @@ def scan_process(pid, needles=None, max_region=DEFAULT_MAX_REGION,
 # harvest
 # ============================================================
 
-def harvest(pid, max_region=DEFAULT_MAX_REGION, max_gap=None):
+def harvest(pid, max_region=DEFAULT_MAX_REGION, max_gap=None,
+            only_private=True, candidate_step=CANDIDATE_STEP):
     """纯结构识别地把池条目捞出来（零已知明文，不喂任何 needle）。
 
-    :return: {pid, entries, texts, pools, scanned_bytes, notes, evidence}
+    :param only_private:   同 scan_process，默认 True（只扫 MEM_PRIVATE 非保护区）
+    :param candidate_step: 候选记录头步进，默认 CANDIDATE_STEP=2
+    :return: {pid, entries, texts, pools, scanned_bytes, notes, evidence,
+              regions_by_type, unreadable_regions}
       entries 为去重后的条目数，texts 为去重后的文本列表（保持首次出现顺序）
       evidence 为「这批条目有多可信」的分级，见下
     :raises MqlLoadError: 同 scan_process
@@ -1030,11 +1277,16 @@ def harvest(pid, max_region=DEFAULT_MAX_REGION, max_gap=None):
       "weak"     —— 有条目，但全是单条链（未成链）或读不动的区占比过高：
                     更像随机字节凑出来的假记录，需人工复核
       "verified" —— 至少一条真正的记录链（>=2 条按 mql_pool 规则链接在一起），
-                    且没有任何区被跳过/切片读取失败
-      "partial"  —— 有真正的记录链，但有区被跳过或切片读取失败：池可能不全
+                    且 **`unreadable_regions == 0`（零未读区）** 且零失败切片。
+                    真实终端每次通常有 28–30 个「声明可读但首屏读取失败」的区，
+                    所以 **verified 在真实终端上通常达不到**，落到 partial 是正常的。
+      "partial"  —— 有真正的记录链，但有区被跳过（unreadable_regions > 0）
+                    或切片读取失败：池可能不全。
     """
     result = scan_process(pid, needles=None, max_region=max_region,
-                          max_gap=max_gap, min_entries=1)
+                          max_gap=max_gap, min_entries=1,
+                          only_private=only_private,
+                          candidate_step=candidate_step)
 
     texts = []
     seen = set()
@@ -1058,12 +1310,18 @@ def harvest(pid, max_region=DEFAULT_MAX_REGION, max_gap=None):
 
     skipped = result.get("skipped_regions") or 0
     failed_slices = result.get("read_failures") or 0
+    unreadable = result.get("unreadable_regions")
+    if unreadable is None:
+        unreadable = skipped
 
+    # verified 的硬条件：有真链 + **零未读区（unreadable_regions == 0）** + 零失败切片。
+    # 真实终端每次常有 28–30 个声明可读但首屏 ReadProcessMemory 失败的区，
+    # 所以 verified 通常达不到，这正是「不为了分级好看而改口径」的体现。
     if result["pools"] == 0 or not texts:
         evidence = "none"
     elif chained == 0:
         evidence = "weak"
-    elif skipped or failed_slices:
+    elif unreadable or skipped or failed_slices:
         evidence = "partial"
     else:
         evidence = "verified"
@@ -1073,12 +1331,17 @@ def harvest(pid, max_region=DEFAULT_MAX_REGION, max_gap=None):
         "harvest：min_entries=1（单条也算池），跨区去重后 %d 条文本 / "
         "%d 条原始命中。" % (len(texts), len(result["hits"])))
     notes.append(
-        "证据分级 %r：成链的区 %d 个（链长 >=2）、跳过区 %d 个、失败切片 %d 个。"
-        % (evidence, chained, skipped, failed_slices))
+        "证据分级 %r：成链的区 %d 个（链长 >=2）、未读区 %d 个"
+        "（unreadable_regions）、失败切片 %d 个；verified 需要零未读区。"
+        % (evidence, chained, unreadable, failed_slices))
     if evidence == "weak":
         notes.append(
             "weak：只有单条记录、没有形成链，mql_pool 的 min_entries=2 规则下"
             "它算不上池 —— 大概率是随机字节凑出的假头部，请人工复核后再采信。")
+    if evidence == "partial" and unreadable:
+        notes.append(
+            "partial：有真链但存在 %d 个未读区（常为 PAGE_GUARD/换出页/驱动映射），"
+            "池可能不全；这是真实终端的常态，不是缺陷。" % (unreadable,))
 
     return {
         "pid": result["pid"],
@@ -1088,6 +1351,8 @@ def harvest(pid, max_region=DEFAULT_MAX_REGION, max_gap=None):
         "scanned_bytes": result["scanned_bytes"],
         "notes": notes,
         "evidence": evidence,
+        "regions_by_type": result.get("regions_by_type") or {},
+        "unreadable_regions": int(unreadable),
     }
 
 
@@ -1114,8 +1379,16 @@ def _pack_form_a(texts):
 
 
 def _selftest():
+    global _enum_regions
     passed = 0
     skipped = 0
+
+    def _fake_enum(regs):
+        """造一个只产出给定 region 字典的 `_enum_regions` 替身（自检用）。"""
+        def gen(handle, pid, label):
+            for r in regs:
+                yield dict(r)
+        return gen
 
     # ---- 1. 平台守卫 ----
     if not sys.platform.startswith("win"):
@@ -1294,8 +1567,11 @@ def _selftest():
 
     # ---- 8. harvest 在自身进程上跑通（结构化返回）----
     hres = harvest(os.getpid(), max_region=1 << 20)
+    # 原有 7 键必须都在；新增 regions_by_type / unreadable_regions 是附加键。
     assert {"pid", "entries", "texts", "pools",
-            "scanned_bytes", "notes", "evidence"} == set(hres), sorted(hres)
+            "scanned_bytes", "notes", "evidence"} <= set(hres), sorted(hres)
+    assert isinstance(hres.get("unreadable_regions"), int), sorted(hres)
+    assert isinstance(hres.get("regions_by_type"), dict), sorted(hres)
     assert hres["evidence"] in ("none", "weak", "verified", "partial"), hres
     assert hres["entries"] == len(hres["texts"]), hres["entries"]
     assert isinstance(hres["texts"], list), hres["texts"]
@@ -1306,10 +1582,134 @@ def _selftest():
         "自身进程合成池成链，evidence 却是 %r（notes=%r）"
         % (hres["evidence"], hres["notes"]))
     if hres["evidence"] == "partial":
-        # 本机真实噪声：PAGE_GUARD 保护区会让部分区被跳过 —— 那正是 partial 的定义
-        assert "跳过" in " ".join(hres["notes"]), hres["notes"]
+        # 本机真实噪声：PAGE_GUARD/换出区会让部分区被跳过 —— 那正是 partial 的定义
+        joined = " ".join(hres["notes"])
+        assert ("未读区" in joined) or ("跳过" in joined) or ("切片" in joined), \
+            hres["notes"]
     print("PASS 8 harvest(自身)：entries=%d，含合成池 %r，evidence=%r"
           % (hres["entries"], carried, hres["evidence"]))
+    passed += 1
+
+    # 记录原有 8 项的通过情况，供回归项（第 13 项）核对。
+    base_passed = passed
+    base_skipped = skipped
+
+    # ========================================================
+    # 追加自检（对应三处实测缺陷）：9~13
+    # ========================================================
+    real_enum = _enum_regions
+
+    # ---- 9. 缺陷①：非 16 对齐起点（+2 / +6 / +0xA）默认参数必须命中 ----
+    #  用 _fake_enum 把扫描限定在三个受控 buffer 上（避免 Python 堆里 bytes
+    #  临时副本被顺带扫到、让「旧 16 对齐实现」蒙混过关）。三个池分别放在
+    #  区基址 +2 / +6 / +0xA 的**非 16 对齐**起点；默认 only_private=True、
+    #  candidate_step=CANDIDATE_STEP 时必须全部解出。
+    align_cases = []
+    align_regs = []
+    align_holders = []
+    for residue, texts in (
+            (0x2, ["GTSTR_ALIGN2_a", "GTSTR_ALIGN2_b"]),
+            (0x6, ["GTSTR_ALIGN6_a", "GTSTR_ALIGN6_b"]),
+            (0xA, ["GTSTR_ALIGN10_a", "GTSTR_ALIGN10_b"])):
+        pool = _pack_form_a(texts)
+        buf = ctypes.create_string_buffer(residue + len(pool) + 16)
+        ctypes.memmove(ctypes.addressof(buf) + residue, pool, len(pool))
+        align_holders.append(buf)
+        align_cases.append((residue, texts, buf, len(pool)))
+        align_regs.append({
+            "base": ctypes.addressof(buf),
+            "size": residue + len(pool) + 16,
+            "protect": PAGE_READWRITE,
+            "state": MEM_COMMIT,
+            "type": MEM_PRIVATE,
+        })
+    _enum_regions = _fake_enum(align_regs)
+    try:
+        ares = scan_process(os.getpid(), max_region=1 << 20)   # 全默认参数
+    finally:
+        _enum_regions = real_enum
+    _keep_align = align_holders
+    atexts = {h.get("text") for h in ares["hits"]}
+    for residue, texts, buf, _plen in align_cases:
+        for t in texts:
+            assert t in atexts, (
+                "缺陷①未修：非 16 对齐起点 +0x%X 的池没命中 %r（命中=%r）"
+                % (residue, t, sorted(atexts)))
+        # 反证旧实现必漏：记录头绝对地址并非 16 的倍数
+        hdr_abs = ctypes.addressof(buf) + residue
+        assert hdr_abs % 16 != 0, ("非对齐构造失败 0x%X" % (hdr_abs,))
+    print("PASS 9 缺陷①（非16对齐）：+2/+6/+0xA 三池默认参数全部命中（%d 条命中）"
+          % (len(ares["hits"]),))
+    passed += 1
+
+    # ---- 10. 缺陷②：含 \r\n\t 的多行字符串必须被识别 ----
+    multi = "Local MT5 -> MT5 trade copier.\r\nline2\tend\n第三行"
+    # 反证旧判据会拒它（mql_pool.is_plausible_text 把 \r\n 当控制字符）
+    assert not real_plausible(multi), "假设不成立：mql_pool 竟接受了多行串"
+    assert _is_plausible_pool_text(multi), "本地放宽判据没接受多行串"
+    # 放两条记录（scan_process 结构模式默认 min_entries=2，单条不成链会被滤掉）
+    mpool = _pack_form_a([multi, "GTSTR_MULTI_TAIL_end"])
+    mbuf = ctypes.create_string_buffer(mpool, len(mpool))
+    _enum_regions = _fake_enum([{
+        "base": ctypes.addressof(mbuf), "size": len(mpool),
+        "protect": PAGE_READWRITE, "state": MEM_COMMIT, "type": MEM_PRIVATE}])
+    try:
+        mres = scan_process(os.getpid(), max_region=1 << 20)
+    finally:
+        _enum_regions = real_enum
+    _keep_multi = mbuf
+    mtexts = [h.get("text") for h in mres["hits"]]
+    assert multi in mtexts, (
+        "缺陷②未修：含 \\r\\n 的多行串没被识别（命中=%r）" % (mtexts,))
+    print("PASS 10 缺陷②（多行串）：含 \\r\\n\\t 的 %r 被识别（旧判据会拒）"
+          % (multi[:24] + "…",))
+    passed += 1
+
+    # ---- 11. 缺陷③：MEM_MAPPED 区默认不产出条目，only_private=False 才产出 ----
+    mt_texts = ["GTSTR_MAPPED_ui_a", "GTSTR_MAPPED_ui_b"]
+    tpool = _pack_form_a(mt_texts)
+    tbuf = ctypes.create_string_buffer(tpool, len(tpool))
+    _enum_regions = _fake_enum([{
+        "base": ctypes.addressof(tbuf), "size": len(tpool),
+        "protect": PAGE_READWRITE, "state": MEM_COMMIT, "type": MEM_MAPPED}])
+    try:
+        r_priv = scan_process(os.getpid(), max_region=1 << 20)
+        r_all = scan_process(os.getpid(), max_region=1 << 20,
+                             only_private=False)
+    finally:
+        _enum_regions = real_enum
+    _keep_mapped = tbuf
+    assert r_priv["pools"] == 0 and not r_priv["hits"], (
+        "缺陷③未修：only_private=True 仍从 MEM_MAPPED 产出 %d 条"
+        % (len(r_priv["hits"]),))
+    assert r_priv["regions_by_type"].get("MEM_MAPPED") == 1, r_priv["regions_by_type"]
+    assert r_all["pools"] >= 1 and any(
+        h.get("text") in mt_texts for h in r_all["hits"]), (
+        "only_private=False 本应扫到 MEM_MAPPED 池，却没产出")
+    assert any("only_private=False" in n for n in r_all["notes"]), (
+        "only_private=False 时 notes 没告警噪声")
+    print("PASS 11 缺陷③（Type 过滤）：MEM_MAPPED 默认 0 条、"
+          "only_private=False 得 %d 条且告警" % (len(r_all["hits"]),))
+    passed += 1
+
+    # ---- 12. 缺陷④：unreadable_regions 字段存在且为 int（scan/harvest 都有）----
+    ures = scan_process(os.getpid(), max_region=1 << 20)
+    assert "unreadable_regions" in ures, sorted(ures)
+    assert isinstance(ures["unreadable_regions"], int), type(ures["unreadable_regions"])
+    assert "regions_by_type" in ures and isinstance(ures["regions_by_type"], dict)
+    uhres = harvest(os.getpid(), max_region=1 << 20)
+    assert "unreadable_regions" in uhres, sorted(uhres)
+    assert isinstance(uhres["unreadable_regions"], int)
+    print("PASS 12 缺陷④（未读区记账）：scan.unreadable_regions=%d（int）、"
+          "harvest.unreadable_regions=%d（int）；verified 需零未读区"
+          % (ures["unreadable_regions"], uhres["unreadable_regions"]))
+    passed += 1
+
+    # ---- 13. 回归：原有 8 项仍全过 ----
+    assert base_passed + base_skipped == 8, (
+        "原有 8 项自检没有全过：passed=%d skipped=%d" % (base_passed, base_skipped))
+    print("PASS 13 回归：原有 8 项自检仍全过（passed=%d, skipped=%d）"
+          % (base_passed, base_skipped))
     passed += 1
 
     print("自检 %d 项通过，%d 项跳过" % (passed, skipped))
