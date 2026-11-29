@@ -27,7 +27,7 @@ EX4/EX5 反编译的瓶颈不在「指令解码」，而在**体（``0x2D8`` 之
 ``extract_header``      format_version u8@3、header_version u16@4、build u16@6、
                         codepage u32@16=1252、描述@0xA8、链接@0x1A8、版本号@0x2A8
 ``locate_body``         头部总长 ``0x2D8``（``0x2B8~0x2D8`` 在 179/179 个文件里
-                        全零）；``body_offset=0x2D8``、``body_size=len-0x2D8``
+                        全零）；``body_offset=0x2E8``、``body_size=len-0x2E8``（载荷起点；0x2D8 是属性区结束）
 ``detect_body_codec``   只产出**候选集合 + 默认 unknown + 排除记录**，不产出结论
 ======================  ========================================================
 
@@ -91,7 +91,7 @@ __all__ = [
 _BYTES_LIKE = (bytes, bytearray, memoryview)
 
 #: 头部总长（= 体起点）。179/179 真实样本里 0x2B8~0x2D8 全零。
-BODY_OFFSET = mql_header.HEADER_SIZE
+BODY_OFFSET = getattr(mql_header, "BODY_START", mql_header.HEADER_SIZE)
 
 # ---------------------------------------------------------------------------
 # 阶段划分
@@ -174,7 +174,7 @@ _DONE_NOTES = {
         "已取 format_version(u8@3) / header_version(u16@4) / build(u16@6) / "
         "codepage(u32@16)，以及三个 UTF-16 槽：描述@0xA8、链接@0x1A8、版本号@0x2A8。",
     "locate_body":
-        "头部总长按 0x2D8 取：body_offset=0x2D8、body_size=len-0x2D8。"
+        "属性区止于 0x2D8；载荷起点取 0x2E8（179/179 实测），0x2D8~0x2E8 为 16 字节全零。"
         "0x2B8~0x2D8 全零是 179/179 的观测；非零时 mql_header 已给出告警。",
     "detect_body_codec":
         "只产出候选集合 + 排除记录：熵 7.96~8.00、zlib/bz2/lzma 解不开 ⇒ 排除标准压缩容器。"
@@ -566,11 +566,13 @@ def _selftest():
     ck(a["header_version"] == 113, "header_version=113", a["header_version"])
     ck(a["build"] == 2425, "build=2425", a["build"])
     ck(a["codepage"] == 1252, "codepage=1252", a["codepage"])
-    ck(a["body_offset"] == 0x2D8, "body_offset=0x2D8", hex(a["body_offset"]))
-    ck(a["body_offset"] == mql_header.HEADER_SIZE,
-       "body_offset == mql_header.HEADER_SIZE")
-    ck(a["body_size"] == len(raw) - 0x2D8, "body_size=len-0x2D8", a["body_size"])
-    ck(a["body_head_hex"] == raw[0x2D8:0x2D8 + _HEAD_HEX_LEN].hex(),
+    ck(a["body_offset"] == BODY_OFFSET, "body_offset=BODY_OFFSET",
+       hex(a["body_offset"]))
+    ck(a["body_offset"] == getattr(mql_header, "BODY_START", mql_header.HEADER_SIZE),
+       "body_offset == mql_header.BODY_START（载荷起点 0x2E8，非属性区结束 0x2D8）")
+    ck(a["body_size"] == len(raw) - BODY_OFFSET, "body_size=len-BODY_OFFSET",
+       a["body_size"])
+    ck(a["body_head_hex"] == raw[BODY_OFFSET:BODY_OFFSET + _HEAD_HEX_LEN].hex(),
        "体起始 16 字节 hex 一致", a["body_head_hex"])
     ck(a["codec_guess"] == "unknown", "codec_guess 默认 unknown", a["codec_guess"])
     ck(a["codec_guess"] in CODEC_CANDIDATES, "codec_guess 属于候选集")
@@ -579,7 +581,8 @@ def _selftest():
     ck(a["stages_done"] == list(DONE_STAGES), "analyze 报出已完成阶段")
     e5 = analyze(_mk("ex5", build=6230))
     ck(e5["kind"] == "ex5" and e5["build"] == 6230, "合成 EX5 kind/build")
-    ck(e5["body_offset"] == 0x2D8, "合成 EX5 body_offset=0x2D8")
+    ck(e5["body_offset"] == BODY_OFFSET, "合成 EX5 body_offset=BODY_OFFSET",
+       hex(e5["body_offset"]))
 
     # ---- 3) decode_body 必抛，消息含「体」与「证据」 ----
     for kw in ({}, {"method": "unknown"}, {"method": "aes_ecb"},
