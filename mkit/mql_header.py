@@ -91,10 +91,20 @@ _BODY_TAIL_ZERO = (0x2B8, 0x2D8)
 SAMPLE_COUNT = {"ex4": 77, "ex5": 101}
 
 EVIDENCE = (
-    "字段统计自 kayzaa/TL-Free-MT4-MT5-Tools 的 178 个真实样本"
-    "（77 .ex4 + 101 .ex5）：魔数 EX- / EX5 零误判；build u16@6；"
-    "代码页 u32@16 恒为 1252；头部版本 u16@4 为 113。"
+    "字段统计自 kayzaa/TL-Free-MT4-MT5-Tools 的 179 个真实样本，"
+    "并用本地 198 次 MetaEditor 编译做正控：魔数 EX- / EX5 零误判；"
+    "build u16@6 与编译器版本精确吻合（MetaEditor 5.0.0.6361 → 0x18D9，"
+    "MT4 metaeditor 5.0.0.2425 → 2425）；"
+    "u32@16 = **编译机器的系统 ANSI 代码页**（本机 198 次编译恒 936，"
+    "商业样本 101/101 = 1252），**与源文件是否含中文无关**；"
+    "头部版本 u16@4 = 113。"
 )
+
+# 更正记录（勿再按旧结论使用）：早前把 u32@16 判为「源文件代码页」，并用
+# 「probe_c 含中文 → 936」当正控 —— 那是错的。198 次本地编译里，纯 ASCII /
+# UTF-8 / UTF-8-BOM / GBK+中文 / CRLF 全部得 936，说明该字段只反映编译机器的
+# 系统 ANSI 代码页。可用它聚类「谁编译的」，不能用它判断源文件编码。
+_CODEPAGE_IS_MACHINE = True
 
 # 观测到的常量（用于校验，不作为硬性拒绝条件）
 _HDR_VERSION_COMMON = 113
@@ -221,7 +231,7 @@ def analyze(data):
             % (out["header_version"], _HDR_VERSION_COMMON))
     if out["codepage"] != _CODEPAGE_COMMON:
         out["notes"].append(
-            "代码页 %d 偏离常见值 %d（178 个样本中未出现过，建议复核）"
+            "u32@16 = %d 与商业样本常见的 %d 不同 —— 这是**编译机器的 ANSI 代码页**，不代表源文件编码"
             % (out["codepage"], _CODEPAGE_COMMON))
     if out["format_version"] not in (2, 4):
         out["notes"].append(
@@ -319,7 +329,7 @@ def _selftest():
     sg = signature()
     ck(sg["verified"] is True and sg["sample_count"] == {"ex4": 77, "ex5": 101},
        "signature 给出样本数", sg["sample_count"])
-    ck("178" in EVIDENCE and "1252" in EVIDENCE, "EVIDENCE 含样本数与代码页")
+    ck("179" in EVIDENCE and "936" in EVIDENCE and "1252" in EVIDENCE, "EVIDENCE 含样本数/机器代码页/商业代码页")
 
     # 7) bytes/bytearray/memoryview 都吃
     for obj in (_mk("ex4"), bytearray(_mk("ex4")), memoryview(_mk("ex4"))):
