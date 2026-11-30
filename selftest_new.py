@@ -257,9 +257,9 @@ for _m in _mk.__all__:
     except Exception as _e:
         _missing.append("%s(%s)" % (_m, str(_e)[:30]))
 check("__all__ 全部可导入", not _missing, ", ".join(_missing) or "%d 个模块" % len(_mk.__all__))
-check("版本号", _mk.__version__ == "1.7.38", _mk.__version__)
+check("版本号", _mk.__version__ == "1.7.39", _mk.__version__)
 check("VERSION 文件一致",
-      "1.7.38" in open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+      "1.7.39" in open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                     "VERSION"), encoding="utf-8").read(),
       "VERSION")
 check("水印", _mk.__watermark__ == "ESK by Calmgh06", _mk.__watermark__)
