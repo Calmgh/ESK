@@ -257,7 +257,11 @@ for _m in _mk.__all__:
     except Exception as _e:
         _missing.append("%s(%s)" % (_m, str(_e)[:30]))
 check("__all__ 全部可导入", not _missing, ", ".join(_missing) or "%d 个模块" % len(_mk.__all__))
-check("版本号", _mk.__version__ == "1.7.37", _mk.__version__)
+check("版本号", _mk.__version__ == "1.7.38", _mk.__version__)
+check("VERSION 文件一致",
+      "1.7.38" in open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    "VERSION"), encoding="utf-8").read(),
+      "VERSION")
 check("水印", _mk.__watermark__ == "ESK by Calmgh06", _mk.__watermark__)
 
 # ============================================================
@@ -361,6 +365,115 @@ if ents:
     data = ex.read_file(e)
     check("exFAT 读内容", data == b"EXFAT-CONTNT", repr(data))
     check("exFAT 时间戳", e.mtime is not None, str(e.mtime))
+
+# ============================================================
+print("\n" + "=" * 70)
+print("8. mql_header  （新增字段与三条更正）")
+print("=" * 70)
+from mkit import mql_header as _mh
+
+
+def _mk_ex(kind="ex4", hdr=113, build=None, ts=1795940887, pos=None):
+    """合成一个 EX4/EX5 头部（只依赖 mql_header 的公开常量）"""
+    if build is None:
+        build = 2425 if kind == "ex4" else 6230
+    if pos is None:
+        pos = (0x18DA8509, 0x13C9750E) if kind == "ex4" else (0, 0)
+    size = 0x300
+    buf = bytearray(size)
+    buf[0:3] = _mh.MAGIC_EX4 if kind == "ex4" else _mh.MAGIC_EX5
+    buf[3] = 0x02
+    struct.pack_into("<H", buf, 4, hdr)
+    struct.pack_into("<H", buf, 6, build)
+    struct.pack_into("<H", buf, 8, 0x1000 if kind == "ex4" else 0x0440)
+    struct.pack_into("<H", buf, 10, 0x8000)
+    struct.pack_into("<H", buf, 12, 0x7000 if kind == "ex4" else 0)
+    struct.pack_into("<I", buf, 16, 1252)
+    struct.pack_into("<I", buf, _mh.EX4_MARK_OFF,
+                     _mh.EX4_U32_44_MARK if kind == "ex4" else _mh.EX5_U32_44_MARK)
+    struct.pack_into("<II", buf, _mh.EX4_NONCE_OFF, pos[0], pos[1])
+    struct.pack_into("<I", buf, _mh.COMPILE_TIME_OFF, ts)
+    for off, s, slot in ((_mh.OFF_DESCRIPTION, "trader.lifestyle", _mh.SLOT_DESCRIPTION),
+                         (_mh.OFF_LINK, "https://example.com/ea", _mh.SLOT_LINK),
+                         (_mh.OFF_VERSION, "1.00", _mh.SLOT_VERSION)):
+        b = s.encode("utf-16-le")[:slot - 2]
+        buf[off:off + len(b)] = b
+    return bytes(buf)
+
+
+_a4, _a5 = _mh.analyze(_mk_ex("ex4")), _mh.analyze(_mk_ex("ex5"))
+
+# --- 新增字段 ①：编译时间 u32@0xA0（EX4/EX5 通用）---
+check("compile_time 是 (ts, iso) 元组",
+      isinstance(_a4["compile_time"], tuple) and len(_a4["compile_time"]) == 2,
+      str(_a4["compile_time"]))
+check("compile_time ISO 正确", _a4["compile_time"] == (1795940887, "2026-11-29T08:28:07Z"),
+      _a4["compile_time"][1])
+check("compile_time 对 EX5 同样可用（非 EX4 独有）",
+      _a5["compile_time"] is not None and _a5["compile_time"][0] == 1795940887)
+_lo, _hi = _mh.COMPILE_TIME_RANGE
+check("compile_time 落在合理 Unix 区间",
+      all(_lo <= a["compile_time"][0] <= _hi for a in (_a4, _a5)))
+
+# --- 新增字段 ②：EX4 独有 per-build nonce（0x78..0x80）---
+check("EX4 nonce = lo | hi<<32",
+      _a4["ex4_build_nonce"]["u64"] == 0x13C9750E18DA8509,
+      hex(_a4["ex4_build_nonce"]["u64"]))
+check("EX4 nonce 拆出 lo/hi",
+      (_a4["ex4_build_nonce"]["nonce_lo"], _a4["ex4_build_nonce"]["nonce_hi"])
+      == (0x18DA8509, 0x13C9750E))
+check("EX5 的 ex4_build_nonce 恒 None", _a5["ex4_build_nonce"] is None)
+check("EX4 该区全零判 None",
+      _mh.analyze(_mk_ex("ex4", pos=(0, 0)))["ex4_build_nonce"] is None)
+check("nonce 只表批次：同批相同 / 跨批不同",
+      _mh.analyze(_mk_ex("ex4", pos=(7, 9)))["ex4_build_nonce"]
+      == _mh.analyze(_mk_ex("ex4", pos=(7, 9)))["ex4_build_nonce"]
+      != _mh.analyze(_mk_ex("ex4", pos=(7, 10)))["ex4_build_nonce"])
+
+# --- 新增字段 ③：platform_specific（按 kind 汇总 EX4 独有字段）---
+check("platform_specific 键齐全",
+      {"kind", "u32@0x44", "u32@0x44_marker", "u16@8", "u16@8_family",
+       "u16@12", "u16@12_grid_0x1000", "ex4_only"} <= set(_a4["platform_specific"]))
+check("u32@0x44==553 → ex4",
+      _a4["platform_specific"]["u32@0x44_marker"] == "ex4")
+check("u32@0x44==0 → ex5",
+      _a5["platform_specific"]["u32@0x44_marker"] == "ex5")
+check("ex4_only 按 kind 汇总",
+      _a4["platform_specific"]["ex4_only"] != {}
+      and _a5["platform_specific"]["ex4_only"] == {})
+
+# --- 更正 ①：u16@4 = 112 不告警（本修正重点）---
+_h112 = _mh.analyze(_mk_ex("ex4", hdr=112))
+check("u16@4=112 正常解析", _h112["header_version"] == 112)
+check("112 不产生「异常」告警",
+      not any("不在观测集合" in n for n in _h112["notes"]))
+check("真正偏离（7）仍告警",
+      any("不在观测集合 {112, 113}" in n
+          for n in _mh.analyze(_mk_ex("ex4", hdr=7))["notes"]))
+
+# --- 更正 ②：EX4 build 四个值 ---
+check("EX4 build 四值 = 78 个",
+      sorted(_mh.EX4_BUILD_DIST) == [2402, 2418, 2423, 2425]
+      and sum(_mh.EX4_BUILD_DIST.values()) == 78, str(_mh.EX4_BUILD_DIST))
+check("build=2402 属观测集合内，不告警",
+      not any("四个值" in n
+              for n in _mh.analyze(_mk_ex("ex4", build=2402))["notes"]))
+
+# --- 更正 ③：u16@8 值域不重叠 / u16@12 EX5 恒 0 ---
+check("u16@8 EX4/EX5 值域不重叠",
+      not (_mh.U16_8_SETS["ex4"] & _mh.U16_8_SETS["ex5"]))
+check("u16@12：EX4 网格 / EX5 恒 0",
+      _a4["platform_specific"]["u16@12_grid_0x1000"] is True
+      and _a5["platform_specific"]["u16@12"] == 0)
+
+# --- docstring 非空（防 `"""…""" % x` 丢 docstring 的历史 bug）---
+check("mql_header 模块 docstring 非空",
+      bool(_mh.__doc__) and len(_mh.__doc__) > 1500,
+      "%d 字符" % len(_mh.__doc__ or ""))
+check("docstring 写明三条更正",
+      all(t in (_mh.__doc__ or "") for t in ("112", "2402", "553")))
+check("docstring 限定 nonce 用途",
+      "不能用于排序" in (_mh.__doc__ or ""))
 
 # ============================================================
 print("\n" + "=" * 70)
