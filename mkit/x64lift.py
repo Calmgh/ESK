@@ -27,7 +27,10 @@ MQL 关键字，也**不可编译**。这是刻意的：MQL 源码级语义（�
 * ``find_functions(data, base=0)``            —— call/jmp 目标定边界（prologue 仅加分）→ ``[{start,end,evidence}]``
 * ``basic_blocks(insns)``                     —— 按跳转/call/ret 切块 → ``[{start,end,insn_count,insns}]``
 * ``call_graph(funcs, insns)``                —— 调用目标（寄存器常量传播）→ ``{target: [caller_start,...]}``
-* ``attribute_strings(data, funcs, pool_region, strings)`` —— 串常量（obj+8/obj+4）归属到函数
+* ``attribute_strings(data, funcs, pool_region, strings, pool=None)`` —— 串常量
+  （obj+8/obj+4）**逐 site + field** 归属到函数（对象枚举交给 ``x64sem.pool_index``）
+* ``attribution_stats(attrib)``                —— 四层计数（引用点 / 对 / 函数 / 不同串）
+* ``StringAttribution``                       —— ``{func: [record]}`` dict 子类（带 ``stats`` / ``warnings``）
 * ``pseudo(func, insns)``                     —— 伪代码骨架文本（逐块注释 + 关键指令）
 * ``report_mirror(data, base=0)``             —— 一键统计（函数数 / 指令数 / 平均长度）
 
@@ -74,6 +77,11 @@ rax/rcx/rdx/r8–r11、保留 rbx/rbp/rsi/rdi/r12–r15）。``jmp`` 只取寄�
   ``obj+4=len``、``obj+8=UTF-16 文本``；代码用 ``movabs reg,<obj+8>`` 或
   ``movabs reg,<obj+4>`` 取址，**``obj+0`` 恒不出现**。p4（``0x2253304B000``）里的
   ``0x225332F2B60`` 是运行时上下文句柄，必须特判、不当串地址。
+* 串归属四层（同镜像、同 138 切分，对象枚举交给 :func:`mkit.x64sem.pool_index` 的结构
+  扫描）：**对象 496 / 引用点 455（+8 270 / +4 185）/ ``(func,string)`` 对 187 /
+  函数 39 / 不同串 132 / ``obj+0`` = 0**。旧实现自己那套串对象枚举报 454（少 42 个对象），
+  且把站点按 ``(func,obj)`` 折叠、``via`` 取首见，于是 161 条 ``+4`` 原始站点只剩 80 条带标签。
+  现在**逐 site + field** 保留，:func:`attribution_stats` 出四层计数，与 ``x64sem`` 逐 site 相等。
 * 4096 B 代码页（熵 5.476，七判据全部命中）：900 条指令；``call`` 54 个同样全是
   寄存器间址；``addsd/movapd`` 出现，说明混有浮点 SIMD 代码。
 """
@@ -104,6 +112,8 @@ __all__ = [
     "basic_blocks",
     "call_graph",
     "attribute_strings",
+    "attribution_stats",
+    "StringAttribution",
     "pseudo",
     "report_mirror",
     "PROLOGUE_PATTERNS",
@@ -621,8 +631,139 @@ def call_graph(funcs, insns):
 # ------------------------------------------------------------------
 # 公共：attribute_strings（串常量归属）
 # ------------------------------------------------------------------
-def attribute_strings(data, funcs, pool_region, strings):
-    """把串池里的字符串对象归属到引用它的函数。
+class StringAttribution(dict):
+    """``{func_start: [record, ...]}``，附带 ``stats`` 与 ``warnings``。
+
+    保持普通 ``dict`` 的全部行为（老调用方按 ``{func: [record]}`` 用不会坏），
+    另加两个属性：
+
+    * ``stats``    —— 四层计数（见 :func:`attribution_stats`）
+    * ``warnings`` —— ``list[str]``：清单式输入告警、文本不可解析告警
+    """
+
+    def __init__(self, *args, **kwargs):
+        dict.__init__(self, *args, **kwargs)
+        self.stats = {}
+        self.warnings = []
+
+
+def _text_of(v):
+    """从索引值里取文本；**只在 ``isinstance(v, str)`` 时取**。
+
+    这是类型守卫（旧实现把任何非 ``str`` 值写成 ``None``，于是 ``{obj: (idx, text)}``
+    这类输入会**静默塌成一个 None**，再按文本去重就只剩 1 条）。现在：
+
+    * ``str``                 → 原样返回
+    * ``(idx, text)`` / ``[idx, text]`` → 取其中**第一个 str**（索引值常是元组）
+    * ``{"text"|"value"|"s": str}``      → 取该字段
+    * 其余 / 非 str          → ``None``（并计入 ``unknown``，不再冒充一个「空串」）
+    """
+    if isinstance(v, str):
+        return v
+    if isinstance(v, dict):
+        for k in ("text", "value", "s", "string"):
+            t = v.get(k)
+            if isinstance(t, str):
+                return t
+        return None
+    if isinstance(v, (tuple, list)):
+        for e in v:
+            t = _text_of(e)  # 递归：``((idx, text),)`` / ``(idx, text)`` 都能取到
+            if t is not None:
+                return t
+        return None
+    return None
+
+
+def _normalize_string_index(strings, warnings):
+    """归一化 ``strings`` → ``(smap, unknown)``。
+
+    ``smap`` 是 ``{obj_addr: text|None}``（``None`` 表示对象已知、文本不可解析）；
+    ``unknown`` 是这类对象的个数。检测到**清单式输入**（记录序列 / 只有地址没有文本）
+    时向 ``warnings`` 里告警——对象枚举的唯一口径是 :func:`mkit.x64sem.pool_index`。
+    """
+    smap = {}
+    unknown = 0
+    listing = False
+
+    if isinstance(strings, dict):
+        for k, v in strings.items():
+            try:
+                a = int(k)
+            except (TypeError, ValueError):
+                raise X64LiftError("strings 字典键必须是整数对象地址，收到 %r" % (k,))
+            t = _text_of(v)
+            smap[a] = t
+            if t is None:
+                unknown += 1
+    else:
+        if isinstance(strings, (list, tuple)):
+            listing = True
+        for item in strings or []:
+            if isinstance(item, dict):
+                a = item.get("addr", item.get("address", item.get("obj")))
+                if a is None:
+                    raise X64LiftError("strings 记录缺少 addr：%r" % (item,))
+                t = _text_of(item)
+                smap[int(a)] = t
+                if t is None:
+                    unknown += 1
+            elif isinstance(item, (tuple, list)) and len(item) >= 1:
+                t = _text_of(item[1:]) if len(item) > 1 else None
+                smap[int(item[0])] = t
+                if t is None:
+                    unknown += 1
+            else:
+                smap[int(item)] = None
+                unknown += 1
+
+    if listing:
+        warnings.append(
+            "strings 传入的是清单式序列（%d 条）：清单只是「见证集」，不是对象全集"
+            "（本样 496 对象里清单只覆盖 450）。对象枚举请改用 x64sem.pool_index 的"
+            "结构扫描结果，或直接传 pool=" % len(smap)
+        )
+    if unknown:
+        warnings.append(
+            "%d/%d 个对象的文本无法解析（非 str，已按 None 处理，不参与「不同串」计数）"
+            % (unknown, len(smap))
+        )
+    return smap, unknown
+
+
+def attribution_stats(attrib):
+    """四层计数：引用点 / ``(func,obj)`` 对 / ``(func,string)`` 对 / 函数 / 不同串。
+
+    「一次归属 = 一条 ``movabs`` + 一个对象」，四层必须分开报，不许互相顶替：
+
+    * ``sites``     —— 引用点条数（= 记录条数，**逐 site + field**）
+    * ``c8`` / ``c4`` —— ``field`` 为 ``+8`` / ``+4`` 的引用点条数
+    * ``obj_pairs`` —— ``(func, obj)`` 去重对数
+    * ``pairs``     —— ``(func, string)`` 去重对数（文本已知的那些）
+    * ``funcs``     —— 有串归属的函数数
+    * ``strings``   —— 不同文本数（``None`` 不参与）
+    * ``unknown``   —— 文本不可解析的引用点条数
+    """
+    recs = []
+    for _fs, lst in attrib.items():
+        recs.extend(lst)
+    obj_pairs = {(r["func"], r["obj"]) for r in recs}
+    known = [r for r in recs if isinstance(r.get("text"), str)]
+    str_pairs = {(r["func"], r["text"]) for r in known}
+    return {
+        "sites": len(recs),
+        "c8": sum(1 for r in recs if r["field"] == "+8"),
+        "c4": sum(1 for r in recs if r["field"] == "+4"),
+        "obj_pairs": len(obj_pairs),
+        "pairs": len(str_pairs),
+        "funcs": len({r["func"] for r in recs}),
+        "strings": len({r["text"] for r in known}),
+        "unknown": len(recs) - len(known),
+    }
+
+
+def attribute_strings(data, funcs, pool_region, strings=None, pool=None):
+    """把串池里的字符串对象**逐 site + field** 归属到引用它的函数。
 
     参数
     ----
@@ -630,8 +771,12 @@ def attribute_strings(data, funcs, pool_region, strings):
     funcs       : ``find_functions`` 的返回值（用于确定 base 与归属区间）
     pool_region : 串池所在区间 ``(base, size)``（也接受单个 base）；``None`` 表示不
                   限定区间。串常量实测在 p1（``0x22527903000``），不在 p4。
-    strings     : 字符串对象列表/字典。元素可为 ``{"addr": int, "text": str}``、
-                  ``(addr, text)`` 或直接的 ``int`` 地址；也接受 ``{addr: text}``。
+    strings     : 串对象索引 ``{obj_addr: text}``（``x64sem.pool_index`` 的返回值）。
+                  也接受记录序列 ``[{"addr": int, "text": str}, ...]`` / ``(addr, text)``
+                  / 直接 ``int`` 地址——但那是**清单式输入**，会告警（见 ``warnings``）。
+    pool        : 串池原始字节。给了它就用 :func:`mkit.x64sem.pool_index` **结构扫描**
+                  枚举对象（唯一口径：本样 **496** 个对象，清单口径只有 422/454）。
+                  与 ``strings`` 二选一，``pool`` 优先。
 
     引用模式
     --------
@@ -642,38 +787,48 @@ def attribute_strings(data, funcs, pool_region, strings):
 
     返回
     ----
-    ``{func_start: [{"addr", "text", "via", "ref"}, ...]}``（按对象地址升序）。
+    :class:`StringAttribution`（``dict`` 子类）：``{func_start: [record, ...]}``，
+    每个 **record 是一条 site+field**（不再按 ``(func, obj)`` 折叠）：
+
+        {"site": movabs 地址, "field": "+8" / "+4", "func": 函数起点,
+         "obj": 对象基址, "text": 文本或 None, "via": "obj+8" / "obj+4",
+         "ref": 立即数, "addr": 同 obj（旧键，兼容保留）}
+
+    列表按 ``(site, field)`` 升序；``.stats`` 是四层计数，``.warnings`` 是告警。
     """
     data = _coerce_data(data)
     if not data or not funcs:
-        return {}
-
-    # ---- 归一化 strings → {obj_addr: text} ----
-    smap = {}
-    if isinstance(strings, dict):
-        for k, v in strings.items():
-            smap[int(k)] = v if isinstance(v, str) else None
-    else:
-        for item in strings or []:
-            if isinstance(item, dict):
-                a = item.get("addr", item.get("address"))
-                if a is not None:
-                    smap[int(a)] = item.get("text")
-            elif isinstance(item, (tuple, list)):
-                if len(item) >= 1:
-                    smap[int(item[0])] = item[1] if len(item) > 1 and isinstance(item[1], str) else None
-            else:
-                smap[int(item)] = None
+        return StringAttribution()
 
     # ---- 归一化 pool_region → (pbase, pend) ----
     if pool_region is None:
         pbase = pend = None
     elif isinstance(pool_region, (tuple, list)):
         pbase = int(pool_region[0])
-        pend = pbase + int(pool_region[1])
+        psize = int(pool_region[1])
+        pend = pbase + psize
     else:
         pbase = int(pool_region)
+        psize = None
         pend = None
+
+    warnings = []
+
+    # ---- 对象枚举：唯一口径是结构扫描池字节 ----
+    if pool is not None:
+        if pbase is None:
+            raise X64LiftError("给了 pool 时必须同时给 pool_region=(base, size)")
+        try:  # 延迟导入：x64sem 顶层反过来 import 本模块，只能调用时导入
+            from .x64sem import pool_index as _pool_index
+        except (ImportError, ValueError):  # 直接 python mkit/x64lift.py 运行
+            from x64sem import pool_index as _pool_index  # type: ignore
+
+        size = psize if psize is not None else len(pool)
+        idx = _pool_index(pool, pbase, size)
+        smap = dict(idx)
+        unknown = 0
+    else:
+        smap, unknown = _normalize_string_index(strings, warnings)
 
     funcs_sorted = sorted(funcs, key=lambda f: f["start"])
     starts = [f["start"] for f in funcs_sorted]
@@ -702,28 +857,43 @@ def attribute_strings(data, funcs, pool_region, strings):
         imm = ins.operands[1].imm
         if imm == CONTEXT_HANDLE:  # p4 运行时上下文句柄，非串地址
             continue
-        if pbase is not None and not (
-            pbase <= imm < (pend if pend is not None else imm + 1)
-        ):
-            continue
         obj = None
-        via = None
+        field = None
         if (imm - 8) in objset:
             obj = imm - 8
-            via = "obj+8"
+            field = "+8"
         elif (imm - 4) in objset:
             obj = imm - 4
-            via = "obj+4"
+            field = "+4"
         if obj is None:
             continue
+        # 护栏判 **obj**（不是 imm）：基址在池外的 8 字节窗口必须被挡掉
+        if pbase is not None:
+            if obj < pbase or (pend is not None and obj >= pend):
+                continue
         fs = enclosing(ins.address)
         if fs is None:
             continue
-        out.setdefault(fs, {}).setdefault(
-            obj, {"addr": obj, "text": smap.get(obj), "via": via, "ref": imm}
+        out.setdefault(fs, []).append(
+            {
+                "site": ins.address,
+                "field": field,
+                "func": fs,
+                "obj": obj,
+                "text": smap.get(obj),
+                "via": "obj+8" if field == "+8" else "obj+4",
+                "ref": imm,
+                "addr": obj,  # 旧键，兼容保留
+            }
         )
 
-    return {fs: [v for _k, v in sorted(d.items())] for fs, d in out.items()}
+    attrib = StringAttribution(
+        (fs, sorted(lst, key=lambda r: (r["site"], r["field"])))
+        for fs, lst in sorted(out.items())
+    )
+    attrib.warnings = warnings
+    attrib.stats = attribution_stats(attrib)
+    return attrib
 
 
 # ------------------------------------------------------------------
@@ -1119,22 +1289,32 @@ def _selftest():
         )
     rec("8 真实 405KB 镜像 函数数≈138（边界集合规模，prologue 仅加分）", ok8, d8)
 
-    # ---- 9) 串常量归属：movabs rax,<obj+8>/<obj+4> 归属到所在函数；上下文句柄特判 ----
+    # ---- 9) 串常量归属：四条判据一次性验 ----
+    #   9a 逐 site + field（不按 (func,obj) 折叠，两条 +4 站点都在）
+    #   9b 护栏判 obj：imm=pbase 但 obj=pbase-8 必须被挡
+    #   9c text 类型守卫：{obj: (idx, text)} 取出真文本，不再塌成 None
+    #   9d 上下文句柄 CONTEXT_HANDLE 特判
     ok9 = False
     d9 = ""
     obj8, obj4 = 0x5100, 0x5120
+    obj_out = 0x5000 - 8  # 基址在池外（pool 从 0x5000 起），其 +8 = 0x5000 落在池内
     b9 = (
         _movabs_call(obj8 + 8)            # movabs rax, obj+8
         + _movabs_call(obj4 + 4)          # movabs rax, obj+4
+        + _movabs_call(obj4 + 4)          # 同 obj 的第二条 +4 站点（折叠会吃掉它）
+        + _movabs_call(obj_out + 8)       # 基址在池外 → 必须被挡
         + _movabs_call(CONTEXT_HANDLE)    # movabs rax, <上下文句柄>
         + bytes([0xC3])                   # ret
     )
     f9 = [{"start": 0x3000, "end": 0x3000 + len(b9)}]
-    st9 = [{"addr": obj8, "text": "hello"}, {"addr": obj4, "text": "world"}]
+    # 9c：文本用 (idx, text) 元组给出 —— 旧实现会塌成 1 个 None
+    st9 = {obj8: (3, "hello"), obj4: (5, "world"), obj_out: (0, "outside")}
+    st9_list = [(obj8, (3, "hello")), (obj4, (5, "world")), (obj_out, (0, "outside"))]
     attr9 = attribute_strings(b9, f9, (0x5000, 0x1000), st9)
     got = attr9.get(0x3000, [])
-    via = {g["addr"]: g["via"] for g in got}
-    txs = {g["addr"]: g["text"] for g in got}
+    fields = [(g["field"], g["obj"], g["text"], g["site"]) for g in got]
+    st9s = attr9.stats
+    leak = [g for g in got if g["obj"] == obj_out]
     # 上下文句柄特判：即使 pool 覆盖 p4 且伪造一个 obj 恰好 +8 命中，也必须被跳过
     attr_ctx = attribute_strings(
         _movabs_call(CONTEXT_HANDLE) + bytes([0xC3]),
@@ -1142,17 +1322,116 @@ def _selftest():
         (0x2253304B000, 0x7DA000),
         [{"addr": CONTEXT_HANDLE - 8, "text": "fake"}],
     )
-    ok9 = (
-        via.get(obj8) == "obj+8"
-        and via.get(obj4) == "obj+4"
-        and txs.get(obj8) == "hello"
-        and txs.get(obj4) == "world"
-        and attr_ctx == {}
+    ok9a = (
+        len(got) == 3
+        and [f for f, _o, _t, _s in fields] == ["+8", "+4", "+4"]
+        and st9s["sites"] == 3
+        and st9s["c8"] == 1
+        and st9s["c4"] == 2
+        and st9s["obj_pairs"] == 2
+        and st9s["pairs"] == 2
+        and st9s["funcs"] == 1
+        and st9s["strings"] == 2
+        and st9s["unknown"] == 0
     )
-    d9 = "hit=%d via=%s texts=%s ctx_skipped=%s" % (
-        len(got), via, list(txs.values()), attr_ctx == {},
+    ok9b = not leak
+    ok9c = (
+        [t for _f, _o, t, _s in fields] == ["hello", "world", "world"]
+        and all(isinstance(t, str) for _f, _o, t, _s in fields)
     )
-    rec("9 串常量归属：obj+8/obj+4 归属 + 上下文句柄 0x225332F2B60 特判", ok9, d9)
+    ok9d = attr_ctx == {}
+    # 9e 清单式输入必须告警（序列 / 只有地址没有文本）
+    attr_list = attribute_strings(b9, f9, (0x5000, 0x1000), st9_list)
+    warn_ok = any("清单式" in w for w in attr_list.warnings)
+    attr_addr_only = attribute_strings(b9, f9, (0x5000, 0x1000), [obj8, obj4])
+    warn_addr = any("清单式" in w for w in attr_addr_only.warnings) and any(
+        "无法解析" in w for w in attr_addr_only.warnings
+    )
+    # 清单式输入仍要能对上逐 site 结果（告警不等于降级）
+    same_as_dict = attr_list.stats == st9s
+    ok9e = warn_ok and warn_addr and same_as_dict
+    ok9 = ok9a and ok9b and ok9c and ok9d and ok9e
+    d9 = (
+        "sites=%d(+8 %d/+4 %d) 对=obj %d/str %d 函数=%d 串=%d | 折叠保留=%s "
+        "护栏挡外=%d 文本=%s 清单告警=%s/%s 同结果=%s ctx_skipped=%s"
+        % (
+            st9s["sites"], st9s["c8"], st9s["c4"], st9s["obj_pairs"], st9s["pairs"],
+            st9s["funcs"], st9s["strings"],
+            [f for f, _o, _t, _s in fields] == ["+8", "+4", "+4"],
+            len(leak), ok9c, warn_ok, warn_addr, same_as_dict, ok9d,
+        )
+    )
+    rec("9 串归属五判据：逐 site+field / 护栏判 obj / text 守卫 / 句柄特判 / 清单告警",
+        ok9, d9)
+
+    # ---- 10) 真实镜像四层数字锁死（对象枚举交给 pool_index）----
+    LOCK = {
+        "objects": 496,
+        "sites": 455,
+        "c8": 270,
+        "c4": 185,
+        "obj_pairs": 187,
+        "pairs": 187,
+        "funcs": 39,
+        "strings": 132,
+    }
+    ok10 = False
+    d10 = ""
+    pool_path = (
+        r"E:\ALL\AAAI\Works\RE\_ex4samples\_work\mt5test\out\D_tl_full\dumps"
+        r"\dump_0000022527903000_1d000.bin"
+    )
+    pool_bytes = None
+    for p in (pool_path,):
+        try:
+            with open(p, "rb") as fh:
+                pool_bytes = fh.read()
+            break
+        except OSError:
+            continue
+    if mdata is None or pool_bytes is None:
+        d10 = "镜像或池 dump 缺失（%s）" % pool_path
+        rec("10 真实镜像四层锁死（对象 496 / 点 455 / 对 187 / 函数 39 / 串 132）",
+            False, d10)
+    else:
+        try:
+            from .x64sem import pool_index as _pool_index
+        except (ImportError, ValueError):
+            from x64sem import pool_index as _pool_index  # type: ignore
+        pb, psz = 0x22527903000, 0x1D000
+        mf = find_functions(mdata, base=0x225278A0000)
+        attr10 = attribute_strings(
+            mdata, mf, (pb, psz), pool=pool_bytes
+        )
+        got10 = dict(attr10.stats)
+        got10["objects"] = len(_pool_index(pool_bytes, pb, psz))
+        idx10 = _pool_index(pool_bytes, pb, psz)
+        # obj+0：立即数恰等于某对象基址的指令数（必须 0）
+        obj0 = 0
+        for ins in _decode_detailed(mdata, 0x225278A0000):
+            if ins.mnemonic not in ("mov", "movabs") or len(ins.operands) < 2:
+                continue
+            if ins.operands[1].type != X86_OP_IMM:
+                continue
+            if ins.operands[1].imm in idx10:
+                obj0 += 1
+        bad = {k: (got10.get(k), v) for k, v in LOCK.items() if got10.get(k) != v}
+        ok10 = (not bad) and obj0 == 0 and not attr10.warnings
+        d10 = (
+            "对象=%d 点=%d(+8 %d/+4 %d) 对=%d 函数=%d 串=%d obj+0=%d"
+            % (
+                got10["objects"], got10["sites"], got10["c8"], got10["c4"],
+                got10["pairs"], got10["funcs"], got10["strings"], obj0,
+            )
+        )
+        if bad:
+            d10 += " | 漂移:" + ",".join(
+                "%s %d≠%d" % (k, a, b) for k, (a, b) in bad.items()
+            )
+        if attr10.warnings:
+            d10 += " | 告警:" + "; ".join(attr10.warnings)
+    rec("10 真实镜像四层锁死（对象 496 / 点 455 / 对 187 / 函数 39 / 串 132）",
+        ok10, d10)
 
     passed = sum(results)
     total = len(results)

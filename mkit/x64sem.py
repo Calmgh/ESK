@@ -962,7 +962,7 @@ def _selftest():
             import os as _os
 
             if _os.path.exists(str_path):
-                hit, seen = _listing_cover(pool_path, pool_base_r, idxr, str_path)
+                _covered, seen = _listing_cover(pool_path, pool_base_r, idxr, str_path)
                 cover = " | 清单覆盖对象=%d/%d" % (seen, len(idxr))
         except Exception:  # noqa: BLE001 - 交叉核对失败不影响口径断言
             cover = ""
