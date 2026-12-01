@@ -88,6 +88,15 @@ Not implemented (raises NotImplementedError rather than lying)
 * Following a forwarder block into the *next* store in the chain.
 * Multi-store chains / previous-store fallback beyond the current image.
 * Overlay resolution against a "previous store" copy.
+
+Partially implemented: previous-store pointer only
+--------------------------------------------------
+``previous_store()`` returns the previous-store GUID that the volume header
+carries (INFERRED offset, see ``VOLUME_HEADER_PREVIOUS_STORE_OFFSET``) and
+``snapshot_chain()`` walks those pointers newest-to-oldest with cycle
+protection.  Only the *pointer* is resolved: reads never follow it, so
+overlays and forwarders still cannot be satisfied from an older store.  "The
+pointer is readable" must not be read as "differential stores are supported".
 """
 
 from __future__ import annotations
@@ -119,6 +128,13 @@ BLOCK_DESCRIPTOR_SIZE = 32
 BLOCK_RANGE_ENTRY_SIZE = 24
 
 VOLUME_HEADER_OFFSET = 0x1E00
+
+#: INFERRED: offset of the previous-store GUID inside the 128-byte volume
+#: header blob.  libvshadow documents the header only up to @96 and calls
+#: @100..511 "unknown (empty values)"; the previous-store link is therefore
+#: read from the first 16 bytes of that undocumented tail.  All-zero means
+#: "no previous store" (this is the oldest store of the chain).
+VOLUME_HEADER_PREVIOUS_STORE_OFFSET = 100
 
 # {3808876b-c176-4e48-b7ae-04046e6cc752} as stored on disk (little-endian GUID)
 VSS_IDENTIFIER = bytes(
@@ -369,6 +385,15 @@ class Vss:
         if len(blob) >= 96:
             info["volume_identifier"] = guid_str(blob[64:80])
             info["store_volume_identifier"] = guid_str(blob[80:96])
+        # INFERRED: previous-store GUID at @100; all-zero means "no predecessor".
+        prev_off = VOLUME_HEADER_PREVIOUS_STORE_OFFSET
+        if len(blob) >= prev_off + 16:
+            raw_prev = bytes(blob[prev_off:prev_off + 16])
+            info["previous_store_raw"] = raw_prev
+            info["previous_store"] = None if _all_zero(raw_prev) else guid_str(raw_prev)
+        else:
+            info["previous_store_raw"] = None
+            info["previous_store"] = None
         return info
 
     def _find_record_block(self, record_type):
@@ -705,6 +730,7 @@ class Vss:
             "volume_size": self.volume_size,
             "volume_identifier": self.volume_identifier,
             "store_volume_identifier": self.store_volume_identifier,
+            "previous_store": self.previous_store(),
             "catalog_entry_count": len(self._catalog_entries),
             "snapshot_count": len(self._snapshots),
             "block_descriptor_count": len(self._descriptors),
@@ -839,11 +865,58 @@ class Vss:
         return blob[start:start + size]
 
     def previous_store(self):
-        """Deliberately unimplemented: previous-store fallback needs the chain."""
-        raise NotImplementedError(
-            "previous-store fallback is not implemented; only the current store "
-            "image is parsed"
-        )
+        """GUID string of the previous (older) store, or ``None`` if none.
+
+        The pointer comes from the volume header (``m_previous_store``-style
+        link).  An all-zero field means "this is the oldest store", which is
+        reported as ``None`` rather than as an error.  A store-file image that
+        has no volume header simply has no such pointer and also returns
+        ``None``.
+
+        Scope warning: only the *pointer* is resolved here.  Reads never follow
+        it, so this is not differential-store support.
+        """
+        if self.mode != "volume":
+            return None
+        raw = self.header.get("previous_store_raw")
+        if not raw or _all_zero(raw):
+            return None
+        return guid_str(raw)
+
+    def snapshot_chain(self, resolve=None, limit=None):
+        """Walk ``previous_store`` newest-to-oldest: ``[current, ..., oldest]``.
+
+        The head of the chain is this image's own identifier.  The first hop
+        always comes from this image's volume header; further hops need an
+        external ``resolve(guid) -> previous guid or None`` callback (e.g. a
+        dict built from several parsed stores), because the older stores are
+        separate images this parser does not open.
+
+        Stops at a store with no predecessor, when a GUID repeats (cycle guard
+        through a ``seen`` set), or after ``limit`` entries
+        (``MAX_CHAIN_BLOCKS`` by default) - so a corrupt A->B->A pointer loop
+        can never spin forever.
+        """
+        cap = MAX_CHAIN_BLOCKS if limit is None else max(1, int(limit))
+        head = self.volume_identifier or self.store_volume_identifier
+        chain = []
+        seen = set()
+        current = head
+        while current is not None and len(chain) < cap:
+            if current in seen:
+                break
+            seen.add(current)
+            chain.append(current)
+            if resolve is not None:
+                nxt = resolve(current)
+            elif current == head:
+                nxt = self.previous_store()
+            else:
+                nxt = None
+            if nxt is None or nxt in seen:
+                break
+            current = nxt
+        return chain
 
     # -- misc ---------------------------------------------------------------
 
@@ -1044,7 +1117,7 @@ def _build_store_image():
     return bytes(img), data_a, data_b
 
 
-def _build_volume_image():
+def _build_volume_image(prev_guid=None):
     size = 0x6000
     img = bytearray(b"\x00" * size)
     guid = _guid_bytes(0xC0FFEE)
@@ -1059,6 +1132,9 @@ def _build_volume_image():
     struct.pack_into("<Q", hdr, 56, 0)       # maximum_size
     hdr[64:80] = guid
     hdr[80:96] = guid
+    if prev_guid is not None:
+        off = VOLUME_HEADER_PREVIOUS_STORE_OFFSET
+        hdr[off:off + 16] = prev_guid
     img[VOLUME_HEADER_OFFSET:VOLUME_HEADER_OFFSET + HEADER_SIZE] = bytes(hdr)
 
     img[0x2000:0x2080] = _block_header(REC_CATALOG, current=0x2000)
@@ -1180,11 +1256,27 @@ def _self_test():
         check("unimpl.forwarder", False, "no exception")
     except NotImplementedError:
         check("unimpl.forwarder", True)
-    try:
-        obj.previous_store()
-        check("unimpl.previous_store", False, "no exception")
-    except NotImplementedError:
-        check("unimpl.previous_store", True)
+
+    # 6b. previous_store(): pointer only, no differential-store reads
+    prev_guid = _guid_bytes(0xFEED)
+    prev_str = "{%s}" % _uuid.UUID(int=0xFEED)
+    vprev = Vss(_build_volume_image(prev_guid))
+    check("prev.none_volume", vprev.info()["previous_store"] == prev_str,
+          vprev.info()["previous_store"])
+    check("prev.guid_str", vprev.previous_store() == prev_str, vprev.previous_store())
+    check("prev.none_store_file", obj.previous_store() is None, obj.previous_store())
+    # all-zero previous_store field => None, not an exception
+    check("prev.zero_is_none", vobj.previous_store() is None, vobj.previous_store())
+    # two-hop chain: current -> FEED -> nothing => 2 entries
+    two_hop = {"{%s}" % _uuid.UUID(int=0xC0FFEE): prev_str, prev_str: None}
+    chain2 = vprev.snapshot_chain(resolve=two_hop.get)
+    check("prev.chain_len2", len(chain2) == 2, chain2)
+    check("prev.chain_order", chain2 == ["{%s}" % _uuid.UUID(int=0xC0FFEE), prev_str], chain2)
+    # A -> B -> A must terminate instead of looping
+    head_str = "{%s}" % _uuid.UUID(int=0xC0FFEE)
+    cyc_a = "{%s}" % _uuid.UUID(int=0x1)
+    cyc = vprev.snapshot_chain(resolve={head_str: cyc_a, cyc_a: head_str}.get)
+    check("prev.chain_cycle", len(cyc) == 2, cyc)
 
     obj.close()
     vobj.close()
