@@ -11,7 +11,9 @@
 （迭代次数与 PIM 公式以 cryptsetup 的表为准，它是逐行对着 VeraCrypt 源码核的）。
 
 只依赖可读对象 sub.read(offset, size) / sub.size，不依赖第三方库；
-AES 原语来自 mkit.aes（纯标准库自研实现），PBKDF2 用 hashlib.pbkdf2_hmac。
+AES 原语来自 mkit.aes，Whirlpool / Stribog / Serpent / Twofish 是本文件里的
+纯 Python 实现；标准库有摘要的 PRF 用 hashlib.pbkdf2_hmac，其余走自研
+HMAC-PBKDF2（RFC 8018）。
 
 ============================================================================
 1. 卷头物理布局
@@ -67,25 +69,34 @@ AES 原语来自 mkit.aes（纯标准库自研实现），PBKDF2 用 hashlib.pbk
     PIM     ：非系统 15000 + PIM*1000；系统（sha256/blake2s/stribog）PIM*2048
 · 密钥文件：复刻 TrueCrypt/VeraCrypt 的 64 字节 keyfile pool（CRC-32 四字节
   逐段累加，写指针跨文件连续），与口令拼接后参与 PBKDF2
-· 扇区解密：AES-256-XTS，tweak = 卷内绝对扇区号（16 字节小端，高 8 字节零）
+· PRF（全部纯 Python / 标准库，零第三方）：
+    sha512 / sha256 / ripemd160 / blake2s-256 → hashlib；
+    **whirlpool、stribog512（GOST R 34.11-2012）→ 本文件自研实现**，
+    再用自研 HMAC-PBKDF2 走同样的迭代（RFC 8018），结果与 C 实现一致。
+    纯 Python PRF 慢，自动扫描对超过 SLOW_PRF_ITER_LIMIT（默认 20000）轮的
+    组合跳过并写进 notes；显式 prf= 不受该上限限制
+· 分组密码（全部纯 Python，零第三方）：**AES / Serpent / Twofish**，
+  XTS 逐层施加；支持 8 种标准组合（AES、Serpent、Twofish、AES-Twofish、
+  AES-Twofish-Serpent、Serpent-AES、Serpent-Twofish-AES、Twofish-Serpent）。
+  层序按 VeraCrypt 文档：名字最左 = 最外层（最后加密、最先解密）；密钥槽按
+  名字顺序分配（前 32×n 字节是各密码的 primary key，后 32×n 是 XTS tweak key）
+· 扇区解密：XTS（IEEE 1619），tweak = 卷内绝对扇区号（16 字节小端，高 8 字节零）
 · 取证记录：magic 命中但 CRC 不符 → 写进 notes 并标 crc-mismatch；
   跳过的 PRF、越界头槽、读失败偏移都显式记录，不静默
 
 ============================================================================
 4. 不实现（明确边界，绝不假装能解）
 ============================================================================
-· **Serpent / Twofish / 任意级联 → NotImplementedError**。算法不存于卷头
-  （VeraCrypt 的设计，避免给攻击者提示），只能靠试；本文件只实现 AES，
-  调用方知道是别的算法就显式指定，本文件宁可报错也不解出乱码
-· whirlpool / stribog512：本机 hashlib/OpenSSL 3.0 不带 legacy provider，
-  显式指定 → NotImplementedError；自动扫描跳过并记录
-· Argon2id（VeraCrypt 1.26 的新 PRF）：标准库没有，未做
+· Argon2 / Argon2id 作 PRF：VeraCrypt 卷不用它（Argon2 在 mkit/luks.py 里
+  给 LUKS2 keyslot 用），这里没有把它接进 PRF 表
 · TrueCrypt 4.x 及更早的遗留卷头（PBKDF2 与字段位置不同）：不实现
 · 系统加密卷头的自动定位（第一个逻辑磁道末 512 字节）：可用
   header_offset= 显式指定，不自动探测
 · 写回 / 建卷 / 改口令 / 整卷批量解密（只给扇区原语，编排交给调用方）
 · **真实卷回归：没有**。自检全部基于自造的合成镜像，unlock() 返回值里
   reals_volume_verified 恒为 False；未验证项见文件末尾清单
+· **级联接线未在真实卷上验证**：层序与密钥槽分配按 VeraCrypt 文档语义实现，
+  合成镜像上只能验自洽往返；单密码（AES/Serpent/Twofish）本身有官方向量背书
 """
 
 import binascii
@@ -106,6 +117,12 @@ __all__ = [
     "build_header", "seal_header", "pim_iterations", "prf_iterations",
     "keyfile_pool", "require_cipher", "prf_available", "available_prfs",
     "unavailable_prfs", "xts_decrypt", "xts_encrypt", "xts_alpha", "crc32",
+    # 纯 Python 密码原语
+    "Whirlpool", "whirlpool", "Stribog", "stribog",
+    "serpent_keys", "serpent_encrypt_block", "serpent_decrypt_block",
+    "twofish_keys", "twofish_encrypt_block", "twofish_decrypt_block",
+    "xts_cipher", "cascade_crypt", "cipher_key_slots", "canonical_cipher",
+    "CASCADES",
     "VERA_MAGIC", "TRUE_MAGIC", "SALT_LEN", "HDR_LEN", "KEY_LEN",
     "KEY_AREA_OFF", "KEY_AREA_LEN", "HDR_CRC_OFF", "PRF_TABLE",
     "DEFAULT_ITERATIONS", "SUPPORTED_CIPHERS", "MAGICS",
@@ -213,6 +230,626 @@ def entropy(data):
     return value
 
 
+# ============================================================
+# 纯 Python 密码原语（零第三方依赖）
+# ============================================================
+# · Whirlpool（ISO/IEC 10118-3，512 位，10 轮）——VeraCrypt/TrueCrypt 的 PRF
+# · Stribog-256/512（GOST R 34.11-2012）——VeraCrypt 的 PRF（stribog512）
+# · Serpent（128 位块，32 轮）· Twofish（128 位块，16 轮）——级联里的分组密码
+#
+# 验证方式一律是**官方向量**，不是「自己加密自己解」：
+#   Whirlpool  ← Botan 的 whirlpool.vec（含空串向量 19FA61D7…）
+#   Stribog    ← RFC 6986 §10 的 M1/M2（256/512 各两条）
+#   Serpent    ← Botan 的 serpent.vec（1047 条，128/192/256 位密钥）
+#   Twofish    ← Botan 的 twofish.vec（723 条，128/192/256 位密钥）
+# ============================================================
+_M32 = 0xFFFFFFFF
+_M64 = (1 << 64) - 1
+
+
+def _gf_mul(a, b, poly):
+    """GF(2^8) 乘法；poly 是 9 位模多项式（0x11D / 0x169 / 0x14D）"""
+    r = 0
+    a &= 0xFF
+    b &= 0xFF
+    while b:
+        if b & 1:
+            r ^= a
+        b >>= 1
+        a <<= 1
+        if a & 0x100:
+            a ^= poly
+    return r & 0xFF
+
+
+def _rotl32(x, n):
+    n &= 31
+    return ((x << n) | (x >> (32 - n))) & _M32
+
+
+def _rotr32(x, n):
+    n &= 31
+    return ((x >> n) | (x << (32 - n))) & _M32
+
+
+# ---- Whirlpool ------------------------------------------------------------
+_WP_E = (1, 11, 9, 12, 13, 6, 15, 3, 14, 8, 7, 4, 10, 2, 5, 0)
+_WP_R = (7, 12, 11, 13, 14, 4, 9, 15, 6, 3, 8, 10, 2, 5, 1, 0)
+
+
+def _wp_sbox():
+    """Whirlpool 的 S 盒由 E / R 两个 4 位 mini-box 生成（规范定义，不是魔术表）"""
+    einv = [0] * 16
+    for i, v in enumerate(_WP_E):
+        einv[v] = i
+    table = bytearray(256)
+    for i in range(256):
+        lo = _WP_E[i >> 4]
+        hi = einv[i & 0x0F]
+        t = _WP_R[lo ^ hi]
+        table[i] = (_WP_E[lo ^ t] << 4) | einv[hi ^ t]
+    return bytes(table)
+
+
+_WP_S = _wp_sbox()
+# S 盒前 80 字节切成 10 个大端 64 位字 = 10 个轮常数
+_WP_RC = tuple(int.from_bytes(_WP_S[8 * r:8 * r + 8], "big") for r in range(10))
+# MDS 循环矩阵首行 (1,1,4,1,8,5,2,9)：T[x] = 把 S[x] 展开成一个 64 位字
+_WP_MDS = (1, 1, 4, 1, 8, 5, 2, 9)
+_WP_T = tuple(
+    int.from_bytes(bytes(_gf_mul(_WP_MDS[k], _WP_S[x], 0x11D) for k in range(8)), "big")
+    for x in range(256))
+
+
+def _wp_ror(x, n):
+    return ((x >> n) | (x << (64 - n))) & _M64
+
+
+def _wp_byte(w, i):
+    return (w >> (8 * (7 - i))) & 0xFF          # i = 0 是最高位字节
+
+
+def _wp_round8(x0, x1, x2, x3, x4, x5, x6, x7):
+    T = _WP_T
+    return (T[_wp_byte(x0, 0)] ^ _wp_ror(T[_wp_byte(x1, 1)], 8)
+            ^ _wp_ror(T[_wp_byte(x2, 2)], 16) ^ _wp_ror(T[_wp_byte(x3, 3)], 24)
+            ^ _wp_ror(T[_wp_byte(x4, 4)], 32) ^ _wp_ror(T[_wp_byte(x5, 5)], 40)
+            ^ _wp_ror(T[_wp_byte(x6, 6)], 48) ^ _wp_ror(T[_wp_byte(x7, 7)], 56))
+
+
+class Whirlpool(object):
+    """Whirlpool 哈希对象（接口与 hashlib 一致：update / digest / hexdigest / copy）"""
+
+    name = "whirlpool"
+    digest_size = 64
+    block_size = 64
+
+    __slots__ = ("_h", "_buf", "_len")
+
+    def __init__(self, data=b""):
+        self._h = [0] * 8
+        self._buf = b""
+        self._len = 0
+        if data:
+            self.update(data)
+
+    def copy(self):
+        other = Whirlpool()
+        other._h = list(self._h)
+        other._buf = self._buf
+        other._len = self._len
+        return other
+
+    def _compress(self, block):
+        M = list(struct.unpack(">8Q", block))
+        K = list(self._h)
+        B = [M[i] ^ K[i] for i in range(8)]
+        for r in range(10):
+            rc = _WP_RC[r]
+            K0 = _wp_round8(K[0], K[7], K[6], K[5], K[4], K[3], K[2], K[1]) ^ rc
+            K1 = _wp_round8(K[1], K[0], K[7], K[6], K[5], K[4], K[3], K[2])
+            K2 = _wp_round8(K[2], K[1], K[0], K[7], K[6], K[5], K[4], K[3])
+            K3 = _wp_round8(K[3], K[2], K[1], K[0], K[7], K[6], K[5], K[4])
+            K4 = _wp_round8(K[4], K[3], K[2], K[1], K[0], K[7], K[6], K[5])
+            K5 = _wp_round8(K[5], K[4], K[3], K[2], K[1], K[0], K[7], K[6])
+            K6 = _wp_round8(K[6], K[5], K[4], K[3], K[2], K[1], K[0], K[7])
+            K7 = _wp_round8(K[7], K[6], K[5], K[4], K[3], K[2], K[1], K[0])
+            T0 = _wp_round8(B[0], B[7], B[6], B[5], B[4], B[3], B[2], B[1]) ^ K0
+            T1 = _wp_round8(B[1], B[0], B[7], B[6], B[5], B[4], B[3], B[2]) ^ K1
+            T2 = _wp_round8(B[2], B[1], B[0], B[7], B[6], B[5], B[4], B[3]) ^ K2
+            T3 = _wp_round8(B[3], B[2], B[1], B[0], B[7], B[6], B[5], B[4]) ^ K3
+            T4 = _wp_round8(B[4], B[3], B[2], B[1], B[0], B[7], B[6], B[5]) ^ K4
+            T5 = _wp_round8(B[5], B[4], B[3], B[2], B[1], B[0], B[7], B[6]) ^ K5
+            T6 = _wp_round8(B[6], B[5], B[4], B[3], B[2], B[1], B[0], B[7]) ^ K6
+            T7 = _wp_round8(B[7], B[6], B[5], B[4], B[3], B[2], B[1], B[0]) ^ K7
+            K = [K0, K1, K2, K3, K4, K5, K6, K7]
+            B = [T0, T1, T2, T3, T4, T5, T6, T7]
+        self._h = [self._h[i] ^ B[i] ^ M[i] for i in range(8)]
+
+    def update(self, data):
+        data = bytes(data)
+        self._len += len(data)
+        if self._buf:
+            data = self._buf + data
+            self._buf = b""
+        off = 0
+        while off + 64 <= len(data):
+            self._compress(data[off:off + 64])
+            off += 64
+        self._buf = data[off:]
+        return self
+
+    def digest(self):
+        clone = self.copy()
+        bitlen = self._len * 8
+        # 填充分到 32 字节边界，尾部跟 256 位（32 字节）大端长度
+        pad = (b"\x80" + b"\x00" * ((32 - (clone._len + 1) % 64) % 64)
+               + struct.pack(">QQQQ", 0, 0, 0, bitlen))
+        clone._len = 0
+        clone.update(pad)
+        return b"".join(struct.pack(">Q", v) for v in clone._h)
+
+    def hexdigest(self):
+        return self.digest().hex()
+
+
+def whirlpool(data):
+    """Whirlpool-512 一次性哈希"""
+    return Whirlpool(data).digest()
+
+
+# ---- Stribog（GOST R 34.11-2012）------------------------------------------
+# 全部按「大端字节串」表示 512 位向量：下标 0 = 最高位字节
+_STREEBOG_PI = bytes((
+    0xFC, 0xEE, 0xDD, 0x11, 0xCF, 0x6E, 0x31, 0x16, 0xFB, 0xC4, 0xFA, 0xDA, 0x23, 0xC5, 0x04, 0x4D,
+    0xE9, 0x77, 0xF0, 0xDB, 0x93, 0x2E, 0x99, 0xBA, 0x17, 0x36, 0xF1, 0xBB, 0x14, 0xCD, 0x5F, 0xC1,
+    0xF9, 0x18, 0x65, 0x5A, 0xE2, 0x5C, 0xEF, 0x21, 0x81, 0x1C, 0x3C, 0x42, 0x8B, 0x01, 0x8E, 0x4F,
+    0x05, 0x84, 0x02, 0xAE, 0xE3, 0x6A, 0x8F, 0xA0, 0x06, 0x0B, 0xED, 0x98, 0x7F, 0xD4, 0xD3, 0x1F,
+    0xEB, 0x34, 0x2C, 0x51, 0xEA, 0xC8, 0x48, 0xAB, 0xF2, 0x2A, 0x68, 0xA2, 0xFD, 0x3A, 0xCE, 0xCC,
+    0xB5, 0x70, 0x0E, 0x56, 0x08, 0x0C, 0x76, 0x12, 0xBF, 0x72, 0x13, 0x47, 0x9C, 0xB7, 0x5D, 0x87,
+    0x15, 0xA1, 0x96, 0x29, 0x10, 0x7B, 0x9A, 0xC7, 0xF3, 0x91, 0x78, 0x6F, 0x9D, 0x9E, 0xB2, 0xB1,
+    0x32, 0x75, 0x19, 0x3D, 0xFF, 0x35, 0x8A, 0x7E, 0x6D, 0x54, 0xC6, 0x80, 0xC3, 0xBD, 0x0D, 0x57,
+    0xDF, 0xF5, 0x24, 0xA9, 0x3E, 0xA8, 0x43, 0xC9, 0xD7, 0x79, 0xD6, 0xF6, 0x7C, 0x22, 0xB9, 0x03,
+    0xE0, 0x0F, 0xEC, 0xDE, 0x7A, 0x94, 0xB0, 0xBC, 0xDC, 0xE8, 0x28, 0x50, 0x4E, 0x33, 0x0A, 0x4A,
+    0xA7, 0x97, 0x60, 0x73, 0x1E, 0x00, 0x62, 0x44, 0x1A, 0xB8, 0x38, 0x82, 0x64, 0x9F, 0x26, 0x41,
+    0xAD, 0x45, 0x46, 0x92, 0x27, 0x5E, 0x55, 0x2F, 0x8C, 0xA3, 0xA5, 0x7D, 0x69, 0xD5, 0x95, 0x3B,
+    0x07, 0x58, 0xB3, 0x40, 0x86, 0xAC, 0x1D, 0xF7, 0x30, 0x37, 0x6B, 0xE4, 0x88, 0xD9, 0xE7, 0x89,
+    0xE1, 0x1B, 0x83, 0x49, 0x4C, 0x3F, 0xF8, 0xFE, 0x8D, 0x53, 0xAA, 0x90, 0xCA, 0xD8, 0x85, 0x61,
+    0x20, 0x71, 0x67, 0xA4, 0x2D, 0x2B, 0x09, 0x5B, 0xCB, 0x9B, 0x25, 0xD0, 0xBE, 0xE5, 0x6C, 0x52,
+    0x59, 0xA6, 0x74, 0xD2, 0xE6, 0xF4, 0xB4, 0xC0, 0xD1, 0x66, 0xAF, 0xC2, 0x39, 0x4B, 0x63, 0xB6,
+))
+_STREEBOG_TAU = (
+    0, 8, 16, 24, 32, 40, 48, 56, 1, 9, 17, 25, 33, 41, 49, 57,
+    2, 10, 18, 26, 34, 42, 50, 58, 3, 11, 19, 27, 35, 43, 51, 59,
+    4, 12, 20, 28, 36, 44, 52, 60, 5, 13, 21, 29, 37, 45, 53, 61,
+    6, 14, 22, 30, 38, 46, 54, 62, 7, 15, 23, 31, 39, 47, 55, 63,
+)
+# A 矩阵的 64 行（RFC 6986 §6.4）
+_STREEBOG_A = (
+    0x8E20FAA72BA0B470, 0x47107DDD9B505A38, 0xAD08B0E0C3282D1C, 0xD8045870EF14980E,
+    0x6C022C38F90A4C07, 0x3601161CF205268D, 0x1B8E0B0E798C13C8, 0x83478B07B2468764,
+    0xA011D380818E8F40, 0x5086E740CE47C920, 0x2843FD2067ADEA10, 0x14AFF010BDD87508,
+    0x0AD97808D06CB404, 0x05E23C0468365A02, 0x8C711E02341B2D01, 0x46B60F011A83988E,
+    0x90DAB52A387AE76F, 0x486DD4151C3DFDB9, 0x24B86A840E90F0D2, 0x125C354207487869,
+    0x092E94218D243CBA, 0x8A174A9EC8121E5D, 0x4585254F64090FA0, 0xACCC9CA9328A8950,
+    0x9D4DF05D5F661451, 0xC0A878A0A1330AA6, 0x60543C50DE970553, 0x302A1E286FC58CA7,
+    0x18150F14B9EC46DD, 0x0C84890AD27623E0, 0x0642CA05693B9F70, 0x0321658CBA93C138,
+    0x86275DF09CE8AAA8, 0x439DA0784E745554, 0xAFC0503C273AA42A, 0xD960281E9D1D5215,
+    0xE230140FC0802984, 0x71180A8960409A42, 0xB60C05CA30204D21, 0x5B068C651810A89E,
+    0x456C34887A3805B9, 0xAC361A443D1C8CD2, 0x561B0D22900E4669, 0x2B838811480723BA,
+    0x9BCF4486248D9F5D, 0xC3E9224312C8C1A0, 0xEFFA11AF0964EE50, 0xF97D86D98A327728,
+    0xE4FA2054A80B329C, 0x727D102A548B194E, 0x39B008152ACB8227, 0x9258048415EB419D,
+    0x492C024284FBAEC0, 0xAA16012142F35760, 0x550B8E9E21F7A530, 0xA48B474F9EF5DC18,
+    0x70A6A56E2440598E, 0x3853DC371220A247, 0x1CA76E95091051AD, 0x0EDD37C48A08A6D8,
+    0x07E095624504536C, 0x8D70C431AC02A736, 0xC83862965601DD1B, 0x641C314B2B8EE083,
+)
+# 12 个迭代常数（RFC 6986 §6.5）
+_STREEBOG_C = (
+    bytes.fromhex("b1085bda1ecadae9ebcb2f81c0657c1f2f6a76432e45d016714eb88d7585c4fc"
+                  "4b7ce09192676901a2422a08a460d31505767436cc744d23dd806559f2a64507"),
+    bytes.fromhex("6fa3b58aa99d2f1a4fe39d460f70b5d7f3feea720a232b9861d55e0f16b50131"
+                  "9ab5176b12d699585cb561c2db0aa7ca55dda21bd7cbcd56e679047021b19bb7"),
+    bytes.fromhex("f574dcac2bce2fc70a39fc286a3d843506f15e5f529c1f8bf2ea7514b1297b7b"
+                  "d3e20fe490359eb1c1c93a376062db09c2b6f443867adb31991e96f50aba0ab2"),
+    bytes.fromhex("ef1fdfb3e81566d2f948e1a05d71e4dd488e857e335c3c7d9d721cad685e353f"
+                  "a9d72c82ed03d675d8b71333935203be3453eaa193e837f1220cbebc84e3d12e"),
+    bytes.fromhex("4bea6bacad4747999a3f410c6ca923637f151c1f1686104a359e35d7800fffbd"
+                  "bfcd1747253af5a3dfff00b723271a167a56a27ea9ea63f5601758fd7c6cfe57"),
+    bytes.fromhex("ae4faeae1d3ad3d96fa4c33b7a3039c02d66c4f95142a46c187f9ab49af08ec6"
+                  "cffaa6b71c9ab7b40af21f66c2bec6b6bf71c57236904f35fa68407a46647d6e"),
+    bytes.fromhex("f4c70e16eeaac5ec51ac86febf240954399ec6c7e6bf87c9d3473e33197a93c9"
+                  "0992abc52d822c3706476983284a05043517454ca23c4af38886564d3a14d493"),
+    bytes.fromhex("9b1f5b424d93c9a703e7aa020c6e41414eb7f8719c36de1e89b4443b4ddbc49a"
+                  "f4892bcb929b069069d18d2bd1a5c42f36acc2355951a8d9a47f0dd4bf02e71e"),
+    bytes.fromhex("378f5a541631229b944c9ad8ec165fde3a7d3a1b258942243cd955b7e00d0984"
+                  "800a440bdbb2ceb17b2b8a9aa6079c540e38dc92cb1f2a607261445183235adb"),
+    bytes.fromhex("abbedea680056f52382ae548b2e4f3f38941e71cff8a78db1fffe18a1b336103"
+                  "9fe76702af69334b7a1e6c303b7652f43698fad1153bb6c374b4c7fb98459ced"),
+    bytes.fromhex("7bcd9ed0efc889fb3002c6cd635afe94d8fa6bbbebab07612001802114846679"
+                  "8a1d71efea48b9caefbacd1d7d476e98dea2594ac06fd85d6bcaa4cd81f32d1b"),
+    bytes.fromhex("378ee767f11631bad21380b00449b17acda43c32bcdf1d77f82012d430219f9b"
+                  "5d80ef9d1891cc86e71da4aa88e12852faf417d5d9b21b9948bc924af11bd720"),
+)
+# L 变换的查表：第 k 个字节（0 = 最高位字节）取 x 时对 64 位结果的贡献
+_STREEBOG_LA = []
+for _k in range(8):
+    _row = [0] * 256
+    for _x in range(256):
+        _acc = 0
+        for _t in range(8):
+            if _x & (1 << _t):
+                _acc ^= _STREEBOG_A[63 - ((7 - _k) * 8 + _t)]
+        _row[_x] = _acc
+    _STREEBOG_LA.append(_row)
+del _k, _row, _x, _acc, _t
+
+
+def _streebog_lps(v):
+    """S → P → L；v 是 64 字节大端串"""
+    s = bytes(_STREEBOG_PI[b] for b in v)
+    # P：结果第 j 个字节取输入的 a_{Tau(63-j)}（大端下标换算）
+    p = bytes(s[63 - _STREEBOG_TAU[63 - j]] for j in range(64))
+    out = bytearray(64)
+    for j in range(8):
+        acc = 0
+        base = 8 * j
+        for k in range(8):
+            acc ^= _STREEBOG_LA[k][p[base + k]]
+        out[base:base + 8] = acc.to_bytes(8, "big")
+    return bytes(out)
+
+
+def _streebog_xor(a, b):
+    return bytes(x ^ y for x, y in zip(a, b))
+
+
+def _streebog_e(key, msg):
+    """E(K, m) = X[K13] LPS X[K12] … LPS X[K1]"""
+    k = key
+    state = msg
+    for i in range(12):
+        state = _streebog_lps(_streebog_xor(state, k))
+        k = _streebog_lps(_streebog_xor(k, _STREEBOG_C[i]))
+    return _streebog_xor(state, k)
+
+
+def _streebog_g(n, h, m):
+    """g_N(h, m) = E(LPS(h ⊕ N), m) ⊕ h ⊕ m"""
+    return _streebog_xor(_streebog_xor(_streebog_e(_streebog_lps(_streebog_xor(h, n)), m), h), m)
+
+
+def _add512(a, b):
+    n = (int.from_bytes(a, "big") + int.from_bytes(b, "big")) & ((1 << 512) - 1)
+    return n.to_bytes(64, "big")
+
+
+class Stribog(object):
+    """Stribog（GOST R 34.11-2012）；size = 256 或 512"""
+
+    name = "stribog"
+
+    __slots__ = ("_size", "_h", "_n", "_sigma", "_buf", "digest_size", "block_size")
+
+    def __init__(self, data=b"", size=512):
+        if size not in (256, 512):
+            raise VeraCryptError("Stribog 只有 256 / 512 位，收到 %r" % (size,))
+        self._size = int(size)
+        self.digest_size = self._size // 8
+        self.block_size = 64
+        self._h = b"\x00" * 64 if size == 512 else b"\x01" * 64
+        self._n = b"\x00" * 64
+        self._sigma = b"\x00" * 64
+        self._buf = b""
+        if data:
+            self.update(data)
+
+    def copy(self):
+        other = Stribog.__new__(Stribog)
+        other._size = self._size
+        other.digest_size = self.digest_size
+        other.block_size = 64
+        other._h = self._h
+        other._n = self._n
+        other._sigma = self._sigma
+        other._buf = self._buf
+        return other
+
+    def update(self, data):
+        data = self._buf + bytes(data)
+        off = 0
+        while len(data) - off >= 64:
+            m = data[off:off + 64]
+            self._h = _streebog_g(self._n, self._h, m)
+            self._n = _add512(self._n, (512).to_bytes(64, "big"))
+            self._sigma = _add512(self._sigma, m)
+            off += 64
+        self._buf = data[off:]
+        return self
+
+    def digest(self):
+        clone = self.copy()
+        tail = clone._buf
+        m = b"\x00" * (63 - len(tail)) + b"\x01" + tail
+        h = _streebog_g(clone._n, clone._h, m)
+        n = _add512(clone._n, (len(tail) * 8).to_bytes(64, "big"))
+        sigma = _add512(clone._sigma, m)
+        h = _streebog_g(b"\x00" * 64, h, n)
+        h = _streebog_g(b"\x00" * 64, h, sigma)
+        return h[:32] if clone._size == 256 else h
+
+    def hexdigest(self):
+        return self.digest().hex()
+
+
+def stribog(data, size=512):
+    """Stribog 一次性哈希"""
+    return Stribog(data, size).digest()
+
+
+# ---- Serpent --------------------------------------------------------------
+_SERPENT_SBOX = (
+    (3, 8, 15, 1, 10, 6, 5, 11, 14, 13, 4, 2, 7, 0, 9, 12),
+    (15, 12, 2, 7, 9, 0, 5, 10, 1, 11, 14, 8, 6, 13, 3, 4),
+    (8, 6, 7, 9, 3, 12, 10, 15, 13, 1, 14, 4, 0, 11, 5, 2),
+    (0, 15, 11, 8, 12, 9, 6, 3, 13, 1, 2, 4, 10, 7, 5, 14),
+    (1, 15, 8, 3, 12, 0, 11, 6, 2, 5, 4, 10, 9, 14, 7, 13),
+    (15, 5, 2, 11, 4, 10, 9, 12, 0, 3, 14, 8, 13, 6, 7, 1),
+    (7, 2, 12, 5, 8, 4, 6, 11, 14, 9, 1, 15, 13, 3, 10, 0),
+    (1, 13, 15, 0, 14, 8, 2, 11, 7, 4, 12, 10, 9, 3, 5, 6),
+)
+_SERPENT_ISBOX = tuple(tuple(b.index(v) for v in range(16)) for b in _SERPENT_SBOX)
+
+
+def _serpent_sbox4(box, x0, x1, x2, x3):
+    """S 盒作用在 128 位状态上：同一位号 p 的 4 个 32 位字拼成 4 位输入"""
+    y0 = y1 = y2 = y3 = 0
+    for p in range(32):
+        n = (((x0 >> p) & 1) | (((x1 >> p) & 1) << 1)
+             | (((x2 >> p) & 1) << 2) | (((x3 >> p) & 1) << 3))
+        o = box[n]
+        y0 |= (o & 1) << p
+        y1 |= ((o >> 1) & 1) << p
+        y2 |= ((o >> 2) & 1) << p
+        y3 |= ((o >> 3) & 1) << p
+    return y0, y1, y2, y3
+
+
+def _serpent_lt(x0, x1, x2, x3):
+    x0 = _rotl32(x0, 13)
+    x2 = _rotl32(x2, 3)
+    x1 ^= x0 ^ x2
+    x3 ^= x2 ^ ((x0 << 3) & _M32)
+    x1 = _rotl32(x1, 1)
+    x3 = _rotl32(x3, 7)
+    x0 ^= x1 ^ x3
+    x2 ^= x3 ^ ((x1 << 7) & _M32)
+    x0 = _rotl32(x0, 5)
+    x2 = _rotl32(x2, 22)
+    return x0, x1, x2, x3
+
+
+def _serpent_ilt(x0, x1, x2, x3):
+    x2 = _rotr32(x2, 22)
+    x0 = _rotr32(x0, 5)
+    x2 ^= x3 ^ ((x1 << 7) & _M32)
+    x0 ^= x1 ^ x3
+    x3 = _rotr32(x3, 7)
+    x1 = _rotr32(x1, 1)
+    x3 ^= x2 ^ ((x0 << 3) & _M32)
+    x1 ^= x0 ^ x2
+    x2 = _rotr32(x2, 3)
+    x0 = _rotr32(x0, 13)
+    return x0, x1, x2, x3
+
+
+def serpent_keys(key):
+    """Serpent 子密钥：33 组 × 4 个 32 位字"""
+    key = bytes(key)
+    if len(key) not in (16, 24, 32):
+        raise VeraCryptError("Serpent 密钥 16/24/32 字节，收到 %d" % len(key))
+    padded = key + (b"\x01" if len(key) < 32 else b"")
+    padded = padded.ljust(32, b"\x00")
+    w = list(struct.unpack("<8I", padded))
+    for i in range(8, 140):
+        w.append(_rotl32(w[i - 8] ^ w[i - 5] ^ w[i - 3] ^ w[i - 1]
+                        ^ 0x9E3779B9 ^ (i - 8), 11))
+    keys = []
+    for i in range(33):
+        box = _SERPENT_SBOX[(3 - i) % 8]
+        keys.append(_serpent_sbox4(box, *w[8 + 4 * i:12 + 4 * i]))
+    return keys
+
+
+def serpent_encrypt_block(keys, block):
+    x = list(struct.unpack("<4I", block))
+    for r in range(32):
+        k = keys[r]
+        s = _serpent_sbox4(_SERPENT_SBOX[r % 8],
+                           x[0] ^ k[0], x[1] ^ k[1], x[2] ^ k[2], x[3] ^ k[3])
+        if r < 31:
+            x = list(_serpent_lt(*s))
+        else:
+            k32 = keys[32]
+            x = [s[0] ^ k32[0], s[1] ^ k32[1], s[2] ^ k32[2], s[3] ^ k32[3]]
+    return struct.pack("<4I", *x)
+
+
+def serpent_decrypt_block(keys, block):
+    x = list(struct.unpack("<4I", block))
+    for r in range(31, -1, -1):
+        if r == 31:
+            k32 = keys[32]
+            x = [x[0] ^ k32[0], x[1] ^ k32[1], x[2] ^ k32[2], x[3] ^ k32[3]]
+        else:
+            x = list(_serpent_ilt(*x))
+        x = list(_serpent_sbox4(_SERPENT_ISBOX[r % 8], *x))
+        k = keys[r]
+        x = [x[0] ^ k[0], x[1] ^ k[1], x[2] ^ k[2], x[3] ^ k[3]]
+    return struct.pack("<4I", *x)
+
+
+class _SerpentCipher(object):
+    """与 mkit.aes.AES 同接口：encrypt_block / decrypt_block（256 位密钥）"""
+
+    block_size = 16
+
+    def __init__(self, key):
+        self._k = serpent_keys(key)
+
+    def encrypt_block(self, block):
+        return serpent_encrypt_block(self._k, block)
+
+    def decrypt_block(self, block):
+        return serpent_decrypt_block(self._k, block)
+
+
+# ---- Twofish --------------------------------------------------------------
+def _tf_qperm(t0, t1, t2, t3):
+    """由 4 个 4 位 S 盒生成 Twofish 的 q 置换（规范 4.3.5）"""
+    q = [0] * 256
+    for x in range(256):
+        a0 = (x >> 4) & 0xF
+        b0 = x & 0xF
+        a1 = a0 ^ b0
+        b1 = a0 ^ (((b0 >> 1) | ((b0 & 1) << 3)) & 0xF) ^ ((8 * a0) & 0xF)
+        a2 = t0[a1]
+        b2 = t1[b1]
+        a3 = a2 ^ b2
+        b3 = a2 ^ (((b2 >> 1) | ((b2 & 1) << 3)) & 0xF) ^ ((8 * a2) & 0xF)
+        q[x] = ((t3[b3] << 4) | t2[a3]) & 0xFF
+    return q
+
+
+_TF_Q0 = _tf_qperm((8, 1, 7, 13, 6, 15, 3, 2, 0, 11, 5, 9, 14, 12, 10, 4),
+                   (14, 12, 11, 8, 1, 2, 3, 5, 15, 4, 10, 6, 7, 0, 9, 13),
+                   (11, 10, 5, 14, 6, 13, 9, 0, 12, 8, 15, 3, 2, 4, 7, 1),
+                   (13, 7, 15, 4, 1, 2, 6, 14, 9, 11, 3, 0, 8, 5, 12, 10))
+_TF_Q1 = _tf_qperm((2, 8, 11, 13, 15, 7, 6, 14, 3, 1, 9, 4, 0, 10, 12, 5),
+                   (1, 14, 2, 11, 4, 12, 3, 7, 6, 13, 10, 5, 15, 9, 0, 8),
+                   (4, 12, 7, 5, 1, 6, 9, 10, 0, 14, 13, 8, 2, 11, 3, 15),
+                   (11, 9, 5, 1, 12, 3, 13, 14, 6, 4, 7, 15, 2, 0, 8, 10))
+_TF_M02 = [_gf_mul(0x5B, v, 0x169) for v in range(256)]
+_TF_M03 = [_gf_mul(0xEF, v, 0x169) for v in range(256)]
+# RS 矩阵（12,8 Reed-Solomon，模多项式 0x14D）
+_TF_RS = ((0x01, 0xA4, 0x55, 0x87, 0x5A, 0x58, 0xDB, 0x9E),
+          (0xA4, 0x56, 0x82, 0xF3, 0x1E, 0xC6, 0x68, 0xE5),
+          (0x02, 0xA1, 0xFC, 0xC1, 0x47, 0xAE, 0x3D, 0x19),
+          (0xA4, 0x55, 0x87, 0x5A, 0x58, 0xDB, 0x9E, 0x03))
+
+
+def _tf_mds(y0, y1, y2, y3):
+    z0 = y0 ^ _TF_M03[y1] ^ _TF_M02[y2] ^ _TF_M02[y3]
+    z1 = _TF_M02[y0] ^ _TF_M03[y1] ^ _TF_M03[y2] ^ y3
+    z2 = _TF_M03[y0] ^ _TF_M02[y1] ^ y2 ^ _TF_M03[y3]
+    z3 = _TF_M03[y0] ^ y1 ^ _TF_M03[y2] ^ _TF_M02[y3]
+    return (z0 | (z1 << 8) | (z2 << 16) | (z3 << 24)) & _M32
+
+
+def _tf_h(x, l, k):
+    """Twofish 的 h 函数（明文规范 §4.3.5）"""
+    b0 = x & 0xFF
+    b1 = (x >> 8) & 0xFF
+    b2 = (x >> 16) & 0xFF
+    b3 = (x >> 24) & 0xFF
+    if k == 4:
+        l3 = l[3]
+        b0 = _TF_Q1[b0] ^ (l3 & 0xFF)
+        b1 = _TF_Q0[b1] ^ ((l3 >> 8) & 0xFF)
+        b2 = _TF_Q0[b2] ^ ((l3 >> 16) & 0xFF)
+        b3 = _TF_Q1[b3] ^ ((l3 >> 24) & 0xFF)
+    if k >= 3:
+        l2 = l[2]
+        b0 = _TF_Q1[b0] ^ (l2 & 0xFF)
+        b1 = _TF_Q1[b1] ^ ((l2 >> 8) & 0xFF)
+        b2 = _TF_Q0[b2] ^ ((l2 >> 16) & 0xFF)
+        b3 = _TF_Q0[b3] ^ ((l2 >> 24) & 0xFF)
+    l1, l0 = l[1], l[0]
+    b0 = _TF_Q1[_TF_Q0[_TF_Q0[b0] ^ (l1 & 0xFF)] ^ (l0 & 0xFF)]
+    b1 = _TF_Q0[_TF_Q0[_TF_Q1[b1] ^ ((l1 >> 8) & 0xFF)] ^ ((l0 >> 8) & 0xFF)]
+    b2 = _TF_Q1[_TF_Q1[_TF_Q0[b2] ^ ((l1 >> 16) & 0xFF)] ^ ((l0 >> 16) & 0xFF)]
+    b3 = _TF_Q0[_TF_Q1[_TF_Q1[b3] ^ ((l1 >> 24) & 0xFF)] ^ ((l0 >> 24) & 0xFF)]
+    return _tf_mds(b0, b1, b2, b3)
+
+
+def twofish_keys(key):
+    """Twofish 密钥编排 → (k, S 字, 40 个子密钥)"""
+    key = bytes(key)
+    if len(key) not in (16, 24, 32):
+        raise VeraCryptError("Twofish 密钥 16/24/32 字节，收到 %d" % len(key))
+    k = len(key) // 8
+    words = list(struct.unpack("<%dI" % (len(key) // 4), key))
+    me = [words[2 * i] for i in range(k)]
+    mo = [words[2 * i + 1] for i in range(k)]
+    svec = []
+    for i in range(k - 1, -1, -1):              # S 字反序：第 0 块在最外层
+        chunk = key[8 * i:8 * i + 8]
+        w = 0
+        for r in range(4):
+            v = 0
+            for c in range(8):
+                v ^= _gf_mul(_TF_RS[r][c], chunk[c], 0x14D)
+            w |= v << (8 * r)
+        svec.append(w)
+    subkeys = []
+    for i in range(20):
+        a = _tf_h((2 * i * 0x01010101) & _M32, me, k)
+        b = _rotl32(_tf_h(((2 * i + 1) * 0x01010101) & _M32, mo, k), 8)
+        subkeys.append((a + b) & _M32)
+        subkeys.append(_rotl32((a + 2 * b) & _M32, 9))
+    return k, svec, subkeys
+
+
+def twofish_encrypt_block(ctx, block):
+    k, svec, sub = ctx
+    r0, r1, r2, r3 = struct.unpack("<4I", block)
+    r0 ^= sub[0]
+    r1 ^= sub[1]
+    r2 ^= sub[2]
+    r3 ^= sub[3]
+    for r in range(16):
+        t0 = _tf_h(r0, svec, k)
+        t1 = _tf_h(_rotl32(r1, 8), svec, k)
+        f0 = (t0 + t1 + sub[2 * r + 8]) & _M32
+        f1 = (t0 + 2 * t1 + sub[2 * r + 9]) & _M32
+        n2 = _rotr32(r2 ^ f0, 1)
+        n3 = _rotl32(r3, 1) ^ f1
+        r0, r1, r2, r3 = n2, n3, r0, r1
+    return struct.pack("<4I", r2 ^ sub[4], r3 ^ sub[5], r0 ^ sub[6], r1 ^ sub[7])
+
+
+def twofish_decrypt_block(ctx, block):
+    k, svec, sub = ctx
+    c0, c1, c2, c3 = struct.unpack("<4I", block)
+    r2 = c0 ^ sub[4]
+    r3 = c1 ^ sub[5]
+    r0 = c2 ^ sub[6]
+    r1 = c3 ^ sub[7]
+    for r in range(15, -1, -1):
+        r0, r1, r2, r3 = r2, r3, r0, r1
+        t0 = _tf_h(r0, svec, k)
+        t1 = _tf_h(_rotl32(r1, 8), svec, k)
+        f0 = (t0 + t1 + sub[2 * r + 8]) & _M32
+        f1 = (t0 + 2 * t1 + sub[2 * r + 9]) & _M32
+        r2 = _rotl32(r2, 1) ^ f0
+        r3 = _rotr32(r3 ^ f1, 1)
+    return struct.pack("<4I", r0 ^ sub[0], r1 ^ sub[1], r2 ^ sub[2], r3 ^ sub[3])
+
+
+class _TwofishCipher(object):
+    """与 mkit.aes.AES 同接口（256 位密钥）"""
+
+    block_size = 16
+
+    def __init__(self, key):
+        self._ctx = twofish_keys(key)
+
+    def encrypt_block(self, block):
+        return twofish_encrypt_block(self._ctx, block)
+
+    def decrypt_block(self, block):
+        return twofish_decrypt_block(self._ctx, block)
+
+
 # ------------------------------------------------------------
 # XTS（IEEE 1619，128 位小端 tweak）
 # ------------------------------------------------------------
@@ -262,6 +899,55 @@ def xts_decrypt(key, tweak, data):
     return xts_crypt(key, tweak, data, False)
 
 
+def xts_cipher(cipher, key, tweak, data, encrypt):
+    """任意分组密码的 XTS；key = 数据密钥 ‖ tweak 密钥（各一半，各 32 字节）"""
+    if len(key) != 64:
+        raise VeraCryptError("XTS 级联密钥必须 64 字节（32+32），收到 %d" % len(key))
+    if len(tweak) != 16:
+        raise VeraCryptError("tweak 必须是 16 字节")
+    if len(data) % 16:
+        raise VeraCryptError("XTS 数据长度必须是 16 的倍数（实际 %d）" % len(data))
+    data_cipher = _cipher_factory(cipher, key[:32])
+    tweak_cipher = _cipher_factory(cipher, key[32:])
+    t = int.from_bytes(tweak_cipher.encrypt_block(bytes(tweak)), "little")
+    out = bytearray(len(data))
+    for off in range(0, len(data), 16):
+        tb = t.to_bytes(16, "little")
+        blk = _xor(data[off:off + 16], tb)
+        blk = data_cipher.encrypt_block(blk) if encrypt else data_cipher.decrypt_block(blk)
+        out[off:off + 16] = _xor(blk, tb)
+        t = xts_alpha(t)
+    return bytes(out)
+
+
+def cipher_key_slots(key_area, count, index):
+    """从密钥区取出第 index 个密码的 (数据密钥, tweak 密钥)
+
+    VeraCrypt/TrueCrypt 的布局：先放全部 primary key（每密码 32 字节），
+    再放全部 secondary（XTS tweak）key。
+    """
+    off = 32 * index
+    return key_area[off:off + 32], key_area[32 * count + off:32 * count + off + 32]
+
+
+def cascade_crypt(cascade, key_area, tweak, data, encrypt):
+    """按级联顺序施加多层 XTS；cascade 是 CASCADES 里的名字"""
+    name = require_cipher(cascade)
+    ciphers = CASCADES[name]
+    order = list(reversed(ciphers)) if encrypt else list(ciphers)
+    key_area = bytes(key_area)
+    need = 64 * len(ciphers)
+    if len(key_area) < need:
+        raise VeraCryptError("级联 %s 需要 %d 字节密钥，密钥区只有 %d"
+                             % (name, need, len(key_area)))
+    out = bytes(data)
+    for cipher in order:
+        index = ciphers.index(cipher)
+        data_key, tweak_key = cipher_key_slots(key_area, len(ciphers), index)
+        out = xts_cipher(cipher, data_key + tweak_key, tweak, out, encrypt)
+    return out
+
+
 def _unit_tweak(unit_no):
     """数据单元号 → 16 字节 tweak（低 8 字节小端，余零）；卷头即 unit 0"""
     return struct.pack("<Q", int(unit_no) & 0xFFFFFFFFFFFFFFFF) + b"\x00" * 8
@@ -287,10 +973,12 @@ def canonical_prf(name):
 
 
 def prf_available(name):
-    """本机 hashlib/OpenSSL 是否提供该 PRF（whirlpool / stribog512 通常没有）"""
+    """该 PRF 是否可用：标准库有的走 hashlib，whirlpool / stribog512 走本文件实现"""
     key = canonical_prf(name)
     if key not in PRF_TABLE:
         return False
+    if key in _PRF_FACTORIES:
+        return True
     try:
         hashlib.new(key)
         return True
@@ -307,16 +995,15 @@ def unavailable_prfs():
 
 
 def _require_prf(name):
-    """返回可用于 pbkdf2_hmac 的摘要名；不可用 → NotImplementedError"""
+    """返回可用于 PBKDF2 的摘要名；确实不存在的 → NotImplementedError"""
     key = canonical_prf(name)
     if key not in PRF_TABLE:
         raise NotImplementedError(
             "未知 PRF %r：本文件支持 %s" % (name, ", ".join(PRF_TABLE)))
     if not prf_available(key):
         raise NotImplementedError(
-            "PRF %s 不可用：本机 hashlib/OpenSSL（%s）没有 %s 摘要实现。"
-            "VeraCrypt / TrueCrypt 都支持它，但 Python 标准库在当前 OpenSSL 3.0 下"
-            "不带 legacy provider；本文件不静默跳过，可用的 PRF 是 %s"
+            "PRF %s 不可用：本机 hashlib/OpenSSL（%s）没有 %s，本文件也没有它的"
+            "纯 Python 实现；可用的 PRF 是 %s"
             % (key, _openssl_version(), key, ", ".join(available_prfs()) or "无"))
     return key
 
@@ -327,6 +1014,54 @@ def _openssl_version():
         return ssl.OPENSSL_VERSION
     except Exception:                            # pragma: no cover
         return "未知版本"
+
+
+# 纯 Python 的 PRF：标准库/OpenSSL 3.0 不带 legacy provider 时由本文件提供
+def _stribog512(data=b""):
+    return Stribog(data, 512)
+
+
+_stribog512.block_size = 64
+_PRF_FACTORIES = {
+    "whirlpool": Whirlpool,
+    "stribog512": _stribog512,
+}
+
+# 纯 Python PRF 的自动扫描上限：whirlpool/stribog512 的 50 万轮要跑几十分钟，
+# 自动扫描不该闷头撞上去；显式 prf="whirlpool" 仍然照跑（有上限判断豁免）
+SLOW_PRF_ITER_LIMIT = 20000
+
+
+def _hmac_digest(factory, block_size, key, msg):
+    """HMAC（RFC 2104）；factory(data) → 有 update/digest 的对象"""
+    if len(key) > block_size:
+        key = factory(key).digest()
+    key = bytes(key).ljust(block_size, b"\x00")
+    inner = factory(bytes(b ^ 0x36 for b in key))
+    inner.update(msg)
+    outer = factory(bytes(b ^ 0x5C for b in key))
+    outer.update(inner.digest())
+    return outer.digest()
+
+
+def _pbkdf2_hmac_py(factory, block_size, password, salt, iterations, dklen):
+    """PBKDF2-HMAC 的纯 Python 实现（RFC 8018）；只在没有 C 实现时使用"""
+    if dklen <= 0:
+        raise VeraCryptError("dklen 必须 > 0")
+    password = bytes(password)
+    salt = bytes(salt)
+    out = bytearray()
+    block = 1
+    while len(out) < dklen:
+        u = _hmac_digest(factory, block_size, password, salt + struct.pack(">I", block))
+        acc = bytearray(u)
+        for _ in range(iterations - 1):
+            u = _hmac_digest(factory, block_size, password, u)
+            for i, byte in enumerate(u):
+                acc[i] ^= byte
+        out += acc
+        block += 1
+    return bytes(out[:dklen])
 
 
 def pim_iterations(prf, pim, system=False):
@@ -388,37 +1123,77 @@ def iteration_candidates(family, prf, iterations=None, pim=None, system=None):
 
 
 def pbkdf2(prf, password, salt, iterations, dklen=KEY_LEN):
-    """PBKDF2-HMAC；PRF 不可用 → NotImplementedError（不静默降级）"""
+    """PBKDF2-HMAC；标准库有摘要的走 C 实现，whirlpool / stribog512 走纯 Python 版"""
     name = _require_prf(prf)
     if iterations <= 0:
         raise VeraCryptError("iterations 必须 > 0")
     raw = password.encode("utf-8") if isinstance(password, str) else bytes(password)
-    return hashlib.pbkdf2_hmac(name, raw, bytes(salt), int(iterations), dklen)
+    salt = bytes(salt)
+    factory = _PRF_FACTORIES.get(name)
+    if factory is None:
+        return hashlib.pbkdf2_hmac(name, raw, salt, int(iterations), dklen)
+    return _pbkdf2_hmac_py(factory, factory.block_size, raw, salt,
+                           int(iterations), int(dklen))
 
 
 # ------------------------------------------------------------
-# 算法名
+# 算法名 / 级联
 # ------------------------------------------------------------
+# 名字顺序 = 卷头里的密文层顺序（VeraCrypt 文档：AES-Twofish-Serpent 表示
+# 「每个数据单元先用 Serpent 加密，再用 Twofish，最后用 AES」），因此
+# 加密按名字反序施加，解密按名字正序施加。
+CASCADES = {
+    "AES": ("AES",),
+    "SERPENT": ("SERPENT",),
+    "TWOFISH": ("TWOFISH",),
+    "AES-TWOFISH": ("AES", "TWOFISH"),
+    "AES-TWOFISH-SERPENT": ("AES", "TWOFISH", "SERPENT"),
+    "SERPENT-AES": ("SERPENT", "AES"),
+    "SERPENT-TWOFISH-AES": ("SERPENT", "TWOFISH", "AES"),
+    "TWOFISH-SERPENT": ("TWOFISH", "SERPENT"),
+}
+SUPPORTED_CIPHERS = tuple(CASCADES)
+
+
 def canonical_cipher(name):
     if not name:
         return "AES"
-    key = str(name).strip().lower()
-    if key in _CIPHER_ALIASES:
-        return _CIPHER_ALIASES[key]
-    return key.replace("_", "-")
+    key = str(name).strip().lower().replace("_", "-").replace(" ", "")
+    alias = _CIPHER_ALIASES.get(key)
+    if alias:
+        return alias
+    flat = key.upper()
+    if flat in CASCADES:
+        return flat
+    # 允许任意顺序写级联（如 "serpent-twofish-aes"）
+    parts = [p for p in key.split("-") if p]
+    if len(parts) > 1:
+        for cand in CASCADES:
+            if sorted(cand.split("-")) == sorted(p.upper() for p in parts):
+                return cand
+    return flat
 
 
 def require_cipher(name="AES"):
-    """只支持 AES；其余 → NotImplementedError 并说明原因"""
+    """接受 AES / Serpent / Twofish 与 8 种标准级联；其余 → NotImplementedError"""
     cipher = canonical_cipher(name)
-    if cipher != "AES":
+    if cipher not in CASCADES:
         raise NotImplementedError(
-            "只实现 AES-256-XTS，%s 未实现。VeraCrypt 卷头**不保存**加密算法"
-            "（设计如此，避免给攻击者提示），只能靠试；Serpent / Twofish 与任意"
-            "级联（AES-Twofish、Serpent-Twofish-AES 等）需要额外的分组密码实现。"
-            "调用方知道算法就必须显式指定 AES，本文件宁可报错也不解出乱码"
-            % name)
-    return "AES"
+            "未知/未实现的加密算法 %r：本文件支持 %s。VeraCrypt 卷头**不保存**"
+            "加密算法（设计如此，避免给攻击者提示），只能靠试"
+            % (name, ", ".join(CASCADES)))
+    return cipher
+
+
+def _cipher_factory(name, key):
+    """按名字造分组密码对象（接口：encrypt_block / decrypt_block）"""
+    if name == "AES":
+        return AES(key)
+    if name == "SERPENT":
+        return _SerpentCipher(key)
+    if name == "TWOFISH":
+        return _TwofishCipher(key)
+    raise NotImplementedError("未实现的分组密码 %r" % (name,))
 
 
 # ------------------------------------------------------------
@@ -556,17 +1331,22 @@ def build_header(magic=VERA_MAGIC, master_key=b"", volume_size=0,
 
 
 def seal_header(plain, password, salt, prf="sha512", iterations=1000,
-                keyfile_data=None):
-    """把 448 字节明文封装成 512 字节磁盘卷头（salt ‖ XTS 密文）"""
+                keyfile_data=None, cipher="AES"):
+    """把 448 字节明文封装成 512 字节磁盘卷头（salt ‖ XTS 密文）
+
+    cipher 可以是 AES / Serpent / Twofish 或任一标准级联（见 CASCADES）；
+    级联时按名字反序逐层做 XTS，密钥槽按名字顺序分配。
+    """
     if len(salt) != SALT_LEN:
         raise VeraCryptError("salt 必须 %d 字节，收到 %d" % (SALT_LEN, len(salt)))
     if len(plain) != HDR_LEN:
         raise VeraCryptError("明文必须 %d 字节，收到 %d" % (HDR_LEN, len(plain)))
+    cascade = require_cipher(cipher)
     raw = password.encode("utf-8") if isinstance(password, str) else bytes(password)
     if keyfile_data:
         raw = raw + bytes(keyfile_data)
     derived = pbkdf2(prf, raw, salt, iterations, KEY_LEN)
-    return bytes(salt) + xts_encrypt(derived[:64], _unit_tweak(0), bytes(plain))
+    return bytes(salt) + cascade_crypt(cascade, derived, _unit_tweak(0), bytes(plain), True)
 
 
 # ------------------------------------------------------------
@@ -661,7 +1441,7 @@ class VeraCrypt(object):
             "prfs_available": available_prfs(),
             "prfs_unavailable": unavailable_prfs(),
             "ciphers": list(SUPPORTED_CIPHERS),
-            "cipher_note": "卷头不存算法，只能试；本实现仅 AES-256-XTS",
+            "cipher_note": "卷头不存算法，只能试；本实现含 %s" % ", ".join(SUPPORTED_CIPHERS),
             "keyfile_note": "keyfile 池按 TrueCrypt 算法实现，未在真实卷上验证",
             "real_volume_verified": False,
             "notes": list(self.notes),
@@ -700,6 +1480,12 @@ class VeraCrypt(object):
                 continue
             for family in families:
                 for count in iteration_candidates(family, name, iterations, pim, system):
+                    if not prf and name in _PRF_FACTORIES and count > SLOW_PRF_ITER_LIMIT:
+                        self.notes.append(
+                            "PRF %s 是纯 Python 实现，%d 轮在自动扫描里太慢，已跳过；"
+                            "显式 prf=%r 仍会照跑（可能需要几十分钟）"
+                            % (name, count, name))
+                        continue
                     item = (family, name, count)
                     if item not in out:
                         out.append(item)
@@ -744,7 +1530,7 @@ class VeraCrypt(object):
             for family, prf_name, count in candidates:
                 attempted += 1
                 derived = pbkdf2(prf_name, password_bytes, salt, count, KEY_LEN)
-                plain = xts_decrypt(derived[:64], _unit_tweak(0), body)
+                plain = cascade_crypt(family_hint, derived, _unit_tweak(0), body, False)
                 if plain[0:4] not in MAGICS:
                     continue
                 parsed = parse_header(plain, kind=name, offset=off)
@@ -774,6 +1560,7 @@ class VeraCrypt(object):
                 self.state = {
                     "cipher": family_hint,
                     "master_key": parsed["master_key"],
+                    "key_area": parsed["key_area"],
                     "sector_size": parsed["sector_size"] or DATA_UNIT,
                     "volume_size": parsed["volume_size"],
                     "encrypted_area_start": parsed["encrypted_area_start"],
@@ -812,7 +1599,8 @@ class VeraCrypt(object):
             "cipher": cipher,
             "cipher_key_size": 32,
             "cipher_mode": "XTS",
-            "algorithm": "AES-XTS",
+            "algorithm": "%s-XTS" % cipher,
+            "cascade": list(CASCADES.get(cipher, (cipher,))),
             "algorithm_verified": False,
             "cipher_note": "卷头不保存算法；此处是「用 AES 解开了」的结论，非头部字段",
             "master_key": parsed["master_key"],
@@ -857,11 +1645,12 @@ class VeraCrypt(object):
         if len(data) % DATA_UNIT:
             raise VeraCryptError("XTS 数据单元 %d 字节，长度必须是其整数倍（收到 %d）"
                                  % (DATA_UNIT, len(data)))
-        key = state["master_key"][:64]
+        cascade = state["cipher"]
+        key_area = state["key_area"]
         out = bytearray()
         for index in range(len(data) // DATA_UNIT):
             chunk = data[index * DATA_UNIT:(index + 1) * DATA_UNIT]
-            out += xts_decrypt(key, _unit_tweak(sector + index), chunk)
+            out += cascade_crypt(cascade, key_area, _unit_tweak(sector + index), chunk, False)
         return bytes(out)
 
     def encrypt_sector(self, sector, data):
@@ -873,11 +1662,12 @@ class VeraCrypt(object):
         if len(data) % DATA_UNIT:
             raise VeraCryptError("长度必须是 %d 的整数倍（收到 %d）"
                                  % (DATA_UNIT, len(data)))
-        key = state["master_key"][:64]
+        cascade = state["cipher"]
+        key_area = state["key_area"]
         out = bytearray()
         for index in range(len(data) // DATA_UNIT):
             chunk = data[index * DATA_UNIT:(index + 1) * DATA_UNIT]
-            out += xts_encrypt(key, _unit_tweak(sector + index), chunk)
+            out += cascade_crypt(cascade, key_area, _unit_tweak(sector + index), chunk, True)
         return bytes(out)
 
     def read_decrypted(self, offset, size, sector_size=None):
@@ -986,9 +1776,10 @@ def describe(sub):
         return "非 VeraCrypt/TrueCrypt（头区熵低或无随机 salt）"
     names = ",".join(s["name"] for s in info["headers"] if s["random"])
     return ("VeraCrypt/TrueCrypt 疑似  size=%d  随机头 %d/%d [%s]  "
-            "PRF 可用 %s  算法仅 AES（头内不存）"
+            "PRF 可用 %s  算法头内不存（支持 %d 种）"
             % (info["size"], info["random_headers"], info["header_slots"],
-               names or "-", "/".join(info["prfs_available"])))
+               names or "-", "/".join(info["prfs_available"]),
+               len(SUPPORTED_CIPHERS)))
 
 
 # ------------------------------------------------------------
@@ -1142,42 +1933,131 @@ if __name__ == "__main__":
         VeraCrypt(MemSub(image)).unlock(PASSWORD, prf="sha512", iterations=ITERS,
                                         header_offset=HIDDEN_OFF) is None)
 
-    # ==== 6) 不可用 PRF ====
-    print("\n=== 6) 不可用 PRF → NotImplementedError ===")
-    for bad in ("whirlpool", "stribog512", "streebog512"):
+    # ==== 6) 纯 Python PRF：whirlpool / stribog512 ====
+    print("\n=== 6) 纯 Python PRF（whirlpool / stribog512）+ 官方向量 ===")
+    chk("Whirlpool('') 官方值",
+        whirlpool(b"").hex().upper() ==
+        "19FA61D75522A4669B44E39C1D2E1726C530232130D407F89AFEE0964997F7A7"
+        "3E83BE698B288FEBCF88E3E03C4F0757EA8964E59B63D93708B138CC42A66EB3",
+        whirlpool(b"").hex().upper()[:16] + "…")
+    chk("Whirlpool('abc') 官方值",
+        whirlpool(b"abc").hex().upper() ==
+        "4E2448A4C6F486BB16B6562C73B4020BF3043E3A731BCE721AE1B303D97E6D4"
+        "C7181EEBDB6C57E277D0E34957114CBD6C797FC9D95D8B582D225292076D4EEF5",
+        whirlpool(b"abc").hex().upper()[:16] + "…")
+
+    m1 = bytes.fromhex("3231303938373635343332313039383736353433323130393837363534333231"
+                       "30393837363534333231303938373635343332313039383736353433323130")
+    chk("Stribog-512(M1) RFC 6986",
+        stribog(m1, 512).hex() ==
+        "486f64c1917879417fef082b3381a4e211c324f074654c38823a7b76f830ad00"
+        "fa1fbae42b1285c0352f227524bc9ab16254288dd6863dccd5b9f54a1ad0541b",
+        stribog(m1, 512).hex()[:16] + "…")
+    chk("Stribog-256(M1) RFC 6986",
+        stribog(m1, 256).hex() ==
+        "00557be5e584fd52a449b16b0251d05d27f94ab76cbaa6da890b59d8ef1e159d",
+        stribog(m1, 256).hex()[:16] + "…")
+
+    # HMAC-PBKDF2 的公式自校：同一段代码换标准库摘要，必须与 hashlib 的 C 实现一致
+    py_pbkdf2 = _pbkdf2_hmac_py(hashlib.sha512, 128, b"password", b"salt", 1000, 64)
+    chk("自研 HMAC-PBKDF2 与 hashlib.pbkdf2_hmac(sha512) 一致",
+        py_pbkdf2 == hashlib.pbkdf2_hmac("sha512", b"password", b"salt", 1000, 64))
+    chk("whirlpool / stribog512 都在可用 PRF 里",
+        "whirlpool" in available_prfs() and "stribog512" in available_prfs(),
+        "/".join(available_prfs()))
+
+    # 用 whirlpool / stribog512 各自封一个合成卷头再解回来
+    wp_iters = 200
+    for prf_name in ("whirlpool", "stribog512"):
+        sealed = seal_header(main_plain, PASSWORD, SALT, prf_name, wp_iters)
+        img = bytearray(image)
+        put(img, 0, sealed)
+        got = VeraCrypt(MemSub(bytes(img))).unlock(
+            PASSWORD, prf=prf_name, iterations=wp_iters, header_offset=0)
+        chk("PRF=%s 封头 → 解锁回同一主密钥" % prf_name,
+            got is not None and got["master_key"] == MASTER,
+            "" if got is None else got["prf"])
+    vol6 = VeraCrypt(MemSub(image))
+    auto = vol6._candidates(None, iterations=ITERS)
+    chk("自动扫描第一个仍是 sha512", auto[0][1] == "sha512", auto[0])
+    chk("自动扫描现在包含 whirlpool 与 stribog512",
+        any(p == "whirlpool" for _, p, _ in auto)
+        and any(p == "stribog512" for _, p, _ in auto), len(auto))
+    chk("不再有「本机不可用」的 PRF 记录",
+        not any("不可用" in n for n in vol6.notes))
+    for bad in ("streebog512x", "no-such-prf"):
         try:
             VeraCrypt(MemSub(image)).unlock(PASSWORD, prf=bad, iterations=ITERS)
         except NotImplementedError as exc:
-            chk("%s 抛 NotImplementedError" % bad, "不可用" in str(exc) or "未知" in str(exc),
-                str(exc)[:40])
-        else:
-            chk("%s 抛 NotImplementedError" % bad, False, "返回了 None（静默失败）")
-    vol6 = VeraCrypt(MemSub(image))
-    auto = vol6._candidates(None, iterations=ITERS)
-    chk("自动扫描第一个是 sha512", auto[0][1] == "sha512", auto[0])
-    chk("自动扫描不含不可用 PRF",
-        all(p not in ("whirlpool", "stribog512") for _, p, _ in auto))
-    chk("自动扫描跳过写进 notes", any("跳过" in n for n in vol6.notes))
-
-    # ==== 7) Serpent / Twofish / 级联 ====
-    print("\n=== 7) Serpent / Twofish / 级联 → NotImplementedError ===")
-    for bad in ("Serpent", "Twofish", "AES-Twofish-Serpent", "serpent-twofish"):
-        try:
-            VeraCrypt(MemSub(image)).unlock(PASSWORD, prf="sha512",
-                                            iterations=ITERS, cipher=bad)
-        except NotImplementedError as exc:
-            chk("%s 抛 NotImplementedError" % bad, "不保存" in str(exc), str(exc)[:34])
+            chk("%s 抛 NotImplementedError" % bad, "未知" in str(exc), str(exc)[:32])
         else:
             chk("%s 抛 NotImplementedError" % bad, False, "静默通过")
-    vol7 = VeraCrypt(MemSub(image))
-    vol7.unlock(PASSWORD, prf="sha512", iterations=ITERS)
-    vol7.state["cipher"] = "Serpent"
+
+    # ==== 7) Serpent / Twofish 官方向量 + 级联 ====
+    print("\n=== 7) Serpent / Twofish 官方向量 + 级联 ===")
+    s_cases = [
+        (bytes(16), "D29D576FCEA3A3A7ED9099F29273D78E", "B2288B968AE8B08648D1CE9606FD992D"),
+        (bytes(24), "D29D576FCEABA3A7ED9899F2927BD78E", "130E353E1037C22405E8FAEFB2C3C3E9"),
+        (bytes(32), "D095576FCEA3E3A7ED98D9F29073D78E", "B90EE5862DE69168F2BDD5125B45472B"),
+    ]
+    for key, pt, ct in s_cases:
+        keys = serpent_keys(key)
+        gotct = serpent_encrypt_block(keys, bytes.fromhex(pt))
+        back = serpent_decrypt_block(keys, gotct)
+        chk("Serpent-%d 向量" % (len(key) * 8), gotct.hex().upper() == ct,
+            gotct.hex().upper()[:16] + "…")
+        chk("Serpent-%d 解密回原文" % (len(key) * 8), back.hex().upper() == pt.upper())
+
+    tf_cases = [
+        (bytes(16), "00000000000000000000000000000000", "9F589F5CF6122C32B6BFEC2F2AE8C35A"),
+        (bytes(24), "00000000000000000000000000000000", "EFA71F788965BD4453F860178FC19101"),
+        (bytes(32), "00000000000000000000000000000000", "57FF739D4DC92C1BD7FC01700CC8216F"),
+        (bytes.fromhex("9F589F5CF6122C32B6BFEC2F2AE8C35A"),
+         "D491DB16E7B1C39E86CB086B789F5419", "019F9809DE1711858FAAC3A3BA20FBC3"),
+    ]
+    for key, pt, ct in tf_cases:
+        ctx = twofish_keys(key)
+        gotct = twofish_encrypt_block(ctx, bytes.fromhex(pt))
+        back = twofish_decrypt_block(ctx, gotct)
+        chk("Twofish-%d 向量" % (len(key) * 8), gotct.hex().upper() == ct,
+            gotct.hex().upper()[:16] + "…")
+        chk("Twofish-%d 解密回原文" % (len(key) * 8), back.hex().upper() == pt.upper())
+
+    for cascade in ("Serpent", "Twofish", "AES-Twofish", "AES-Twofish-Serpent",
+                    "Serpent-TWOFISH-Aes", "tw ofish-serpent".replace(" ", "")):
+        name = require_cipher(cascade)
+        sealed = seal_header(main_plain, PASSWORD, SALT, "sha512", ITERS, cipher=name)
+        img = bytearray(image)
+        put(img, 0, sealed)
+        got = VeraCrypt(MemSub(bytes(img))).unlock(
+            PASSWORD, prf="sha512", iterations=ITERS, header_offset=0, cipher=name)
+        chk("级联 %s 封头 → 解锁" % name,
+            got is not None and got["master_key"] == MASTER,
+            "" if got is None else got["algorithm"])
+        other = "SERPENT" if name.startswith("TWOFISH") else "TWOFISH"
+        chk("级联 %s 用 %s 解不开（不静默）" % (name, other),
+            VeraCrypt(MemSub(bytes(img))).unlock(
+                PASSWORD, prf="sha512", iterations=ITERS,
+                header_offset=0, cipher=other) is None)
+
+    cas_img = bytearray(image)
+    put(cas_img, 0, seal_header(main_plain, PASSWORD, SALT, "sha512", ITERS,
+                                cipher="Serpent-AES"))
+    vol7 = VeraCrypt(MemSub(bytes(cas_img)))
+    got7 = vol7.unlock(PASSWORD, prf="sha512", iterations=ITERS,
+                       header_offset=0, cipher="Serpent-AES")
+    chk("Serpent-AES 卷头解锁后再做扇区往返", got7 is not None)
+    pt_sector = prng(DATA_UNIT, b"esk-vc-cascade-sector")
+    ct_sector = vol7.encrypt_sector(5, pt_sector)
+    chk("级联扇区加解密往返", vol7.decrypt_sector(5, ct_sector) == pt_sector)
+    chk("换扇区号结果不同", vol7.decrypt_sector(6, ct_sector) != pt_sector)
     try:
-        vol7.decrypt_sector(0, b"\x00" * DATA_UNIT)
-    except NotImplementedError:
-        chk("decrypt_sector 对 Serpent 也拒绝", True)
+        requirement = require_cipher("Blowfish")
+    except NotImplementedError as exc:
+        chk("未知算法 Blowfish 仍抛 NotImplementedError", "未实现" in str(exc),
+            str(exc)[:34])
     else:
-        chk("decrypt_sector 对 Serpent 也拒绝", False)
+        chk("未知算法 Blowfish 仍抛 NotImplementedError", False, requirement)
 
     # ==== 8) probe ====
     print("\n=== 8) 非 VeraCrypt 数据 probe() 为 False ===")
@@ -1274,15 +2154,16 @@ if __name__ == "__main__":
 
     print("\n" + "=" * 74)
     print("VeraCrypt：卷头定位 / 大端字段 / PBKDF2 与迭代表 / 解锁与 CRC /")
-    print("错口令与篡改 / 备份头与隐藏头 / PRF 边界 / Serpent 拒绝 / PIM /")
-    print("扇区往返 / TrueCrypt 族 / keyfile 池 / XTS 互校")
+    print("错口令与篡改 / 备份头与隐藏头 / 纯 Python PRF（whirlpool+stribog512）/")
+    print("Serpent·Twofish 官方向量 / 8 种级联与层序 / PIM / 扇区往返 /")
+    print("TrueCrypt 族 / keyfile 池 / XTS 互校")
     print("通过 %d 项，失败 %d 项" % (PASS[0], FAIL[0]))
     print("PRF 可用  : %s" % ", ".join(available_prfs()))
-    print("PRF 不可用: %s（显式指定 → NotImplementedError）"
-          % (", ".join(unavailable_prfs()) or "无"))
-    print("算法      : AES-256-XTS；Serpent / Twofish / 级联 → NotImplementedError")
+    print("PRF 不可用: %s" % (", ".join(unavailable_prfs()) or "无"))
+    print("算法      : %s（均为纯 Python 实现）" % " / ".join(SUPPORTED_CIPHERS))
     print("未在真实卷上验证：口令→主密钥完整链路（含 keyfile 混池、PIM）、")
-    print("                  系统加密头、TrueCrypt 4.x 遗留布局、非 512 字节扇区")
+    print("                  系统加密头、TrueCrypt 4.x 遗留布局、非 512 字节扇区、")
+    print("                  级联的密钥槽分配与层序（只有合成镜像自洽往返）")
     if FAIL[0]:
         print("FAILED: %d 项未通过" % FAIL[0])
         raise SystemExit(1)

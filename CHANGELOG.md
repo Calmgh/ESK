@@ -3,6 +3,50 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.8.0] - 2026-12-01
+
+### 对齐 LovelyCarve：补齐 10 个半覆盖项，修掉 7 个"静默读错数据"的真 bug
+
+本批集中处理 `docs/FEATURES.md` 里"代码路径已完备但细节未做"的项。
+十个模块全部通过自检（全仓 **100 模块 0 失败**）；累计 **+12,700 行**。
+
+#### 补功能（含关键格式依据）
+
+| 模块 | 前 → 后 | 自检 | 补了什么 |
+|---|---|---|---|
+| `bcachefs` | 974 → 3775 | 78 → **207** | **btree 层**（此前不能列目录/读文件）；bkey 位流从**最后一个 u64 最高位** MSB→LSB、字段序 inode→offset→snapshot→size→version_hi/lo、取值后**加** field_offset；extent 元素类型 = 首置位编号（`__ffs`） |
+| `nilfs2` | +1499/−88 | 41 → **110** | **ss_sumsum 强校验 + SUFILE 语义**；算法定死为 **CRC32(`crc32_le`) 不是 CRC32C**：`ss_sumsum=CRC32(seed, 摘要区[8,sumbytes))`、`ss_datasum=CRC32(seed, pseg[4,nblocks*bs))` |
+| `ocfs2` | 1436 → 2774 | 47 → **156** | **索引目录 + 位图逐位**；DX 三层实为 DXDIR01/EXBLK01/DXLEAF1（**无 dx_node 签名、无 hash version 字段**） |
+| `xfs` | 835 → 1999 | **18/18** | **attr fork + rmap**；`forkoff<<3` 相对 **data fork 起点**；rmap 块头 56B(`RMB3`)、记录 24B、键槽 40B、指针 `56+maxrecs*40+i*4` |
+| `erofs` | 1169 → 2020 | 51 → **117** | **CHUNK_BASED + LZMA**；`i_u={le16 format; le16 reserved}`（非 startblk）；**LZMA 是 `FORMAT_RAW` 不是 `FORMAT_ALONE`** |
+| `gfs2` | +852/−53 | **21 组** | **readlink + rindex**；`GFS2_METATYPE_RIN` **不存在**，EXHASH 是平坦表 + `dir_double_exhash()` |
+| `dmg` | 662 → 1334 | 通过 | **ADC 完整**（`b&0x80` 字面量 / `b&0x40` 3B 回溯 / 否则 2B 回溯；`0x00–0x3F` 是回溯、`0xC0–0xFF` 是长字面量、**无结束标记**）；LZVN 十类 opcode 完整，`bvx1/bvx2` 抛错并列缺失 4 部件 |
+| `hfs` | 1887 → 2678 | 48 → **73** | **extents overflow 续链**；覆盖率 HFS+ **80%→100%**、经典 HFS **60%→100%** |
+| `volume` | 288 → 420 | **8 项新增** | **GPT 重写**（见下） |
+| `luks`/`veracrypt` | 进行中 | — | Argon2 / 剩余 PRF 与密码 |
+
+#### 修掉的真 bug（都是"静默读错数据"，不是缺功能）
+
+1. **volume**：`parse()` 在 **MBR 偏移 450** 找 `EFI PART`，而 GPT 头在 **LBA1** → **GPT 盘被当 MBR 解析**，只能看到 `0xEE` 保护分区。改到 LBA1（512/4096 都试）+ 末 LBA 备份头恢复 + 头/表 CRC32 双校验。
+2. **gfs2**：`_bmap()` radix 下降**未取模** → `listdir` **静默漏 9.16%**（3721/4096）；修正后 **4096/4096**，`_bmap` 错映射 7/68 → 0/68。
+3. **ocfs2**：`inode()` 对带索引标志的目录**清空 `extents`** → 把 `i_list` 里的**真实目录数据整个丢掉**。
+4. **erofs**：lcluster 枚举顺序写反（PLAIN↔HEAD 对调）→ 真实镜像会把 PLAIN 簇当压缩簇；extent 检测用不存在的 `0x0400` 位。
+5. **xfs**：`ag_info()` 把 `agf_versionnum` 当 `seqno` → roots/levels **整体前移 4 字节**。
+6. **nilfs2**：`verify_segsum()` 覆盖范围错（把 `ss_datasum` 纳入→误报）；`blocks_left` 少减 SR 块；SR 位置与内核布局（SR 是 pseg 最后一块）不符。
+7. **hfs / bcachefs**：HFS+ 的 `_segs` 缓存被"只有内联 8 段"钉死、extents 文件自举放弃；`bch_sb.flags` 实为 `flags[8]`(144..208)，原按 `flags[7]` 读并把 `flags[7]` 误标成 `write_time`（上游**无**该字段）。
+
+#### 文档
+
+- `FEATURES.md` 修正过时小结：原文"33 种里已覆盖 13 种，其余 20 种为计划项"，
+  实际 **34 项 / 33 项 `[*]` / 1 项 `[~]`**（唯一 `[~]` 是 FAT12/16/32，属【缺真实样本】）
+- 逐行按实测重写：GPT、XFS、EROFS、GFS2、DMG、HFS、bcachefs、文件系统小结
+
+#### 已知跑法坑（记录，避免重复发现）
+
+`selftest_all.py` 需 `PYTHONIOENCODING=utf-8`：GBK 控制台会让 `mql_resource`/`mqldec`
+打印的 `−`/`⟲` 抛 `UnicodeEncodeError`；`regf` 是 CLI 工具，缺参数退出码 2。
+两者都**不是缺陷**。
+
 ## [1.7.39] - 2026-12-01
 
 ### `docs/MQL_FINDINGS.md`：新增 G6–G14 九条 + 作废 R32–R37

@@ -15,7 +15,10 @@ APFS 之前的 Mac 检材（10.12 及更早的系统盘、.dmg 分发包）基�
       卷尾 1024 处的备份卷头，并在 info() 里标出用的是哪一份
     · 五个特殊文件 fork：allocation / extents / catalog / attributes / startup
       （attributes 与 startup 只报位置和大小，不解析内容）
-    · fork 按 extent 表读取；fragment 超过 8 段时查 extents overflow B-tree 续链
+    · fork 按 extent 表读取；内联 8 段不够时查 extents overflow B-tree 续链
+      （键 `HFSPlusExtentKey{forkType, fileID, startBlock}`，一次遍历建索引，
+      按 startBlock 升序、去重、按 logicalSize 裁剪；extents overflow 文件
+      自己超出 8 段时用定点迭代自举展开）
     · Catalog B-tree：节点描述符、BTHeaderRec、索引节点下钻、叶子链遍历、
       记录偏移表（表在节点尾部、逆序）、键比较（大小写折叠近似 HFS+ 的
       FastUnicodeCompare）
@@ -42,11 +45,23 @@ APFS 之前的 Mac 检材（10.12 及更早的系统盘、.dmg 分发包）基�
 
 HFS 经典（HFS Standard / Mac OS Standard，签名 'BD'）：
     · 已实现：MDB @1024 字段解析、卷名（MacRoman Pascal 串）、分配块参数、
-      文件/目录计数、HFS+ wrapper 内嵌卷定位 embedded_volume()
-    · 未实现：经典 HFS 的目录遍历与文件读取。Catalog B-tree 的键是
-      parentID + 31 字节 MacRoman 名，与 HFS+ 的 HFSUniStr255 键完全不同，
-      本模块不解析。listdir() 会抛 NotImplementedError——请优先用
-      embedded_volume() 找到 wrapper 里的 HFS+ 卷再交给 HfsPlus。
+      文件/目录计数、Catalog B 树遍历与文件读取、HFS+ wrapper 内嵌卷定位
+      embedded_volume()
+    · Catalog 的 fork 超过 3 个 extent 时，其余 extent 从 extents overflow
+      B 树续上（MDB 的 drXTFlSize@0x82 / drXTExtRec@0x86 定位该文件；
+      键 HFSExtKey{keyLength u8=7, forkType u8, fileID u32, startBlock u16}，
+      记录体 3 个 HFSExtentRec{startBlock u16, blockCount u16}）
+    · 文件级 fork 同样走通：HFSCatalogFile 的 dataExtents@74 / rsrcExtents@86
+      自带 3 段，第 4 段及以后按 (forkType, fileID=filFlNum) 从 extents
+      overflow 续链；记录里没有 extent 信息时才退回「首块 + 连续读」
+    · 未实现/待校正：经典 Catalog 的目录记录与线程记录字段偏移与 Apple
+      hfs_format.h 不一致（HFSCatalogFolder 的 createDate 实际在 @12、
+      modifyDate @16，本模块按 @14/@18 读；HFSCatalogThread 的 parentID
+      实际在 @10、nodeName @14，本模块按 @2/@6 读）。文件记录的偏移
+      （fileID@20 / dataStartBlock@24 / dataLength@26 / dataExtents@74）
+      已与规范对齐。目录记录这处偏差只影响日期与「目录名→CNID」映射，
+      合成镜像上读写的都是零值/自身约定，所以自检看不出来；要在真实
+      经典 HFS 卷上取准，需要连记录写入侧一起校正，属于另一处改动
 """
 
 import datetime
@@ -188,7 +203,8 @@ class Fork(object):
     """HFSPlusForkData{ logicalSize u64, clumpSize u32, totalBlocks u32,
     extents[8]{startBlock u32, blockCount u32} }"""
 
-    __slots__ = ("logical_size", "clump_size", "total_blocks", "extents", "_segs")
+    __slots__ = ("logical_size", "clump_size", "total_blocks", "extents",
+                 "_segs", "_segs_id")
 
     def __init__(self, logical_size=0, clump_size=0, total_blocks=0, extents=None):
         self.logical_size = logical_size
@@ -196,6 +212,7 @@ class Fork(object):
         self.total_blocks = total_blocks
         self.extents = list(extents or [])
         self._segs = None            # 解析后的 [(字节偏移, 字节长度)]
+        self._segs_id = None         # 上面这份是按哪组 (fileID, forkType) 算的
 
     @classmethod
     def parse(cls, buf, off=0):
@@ -323,6 +340,10 @@ class _BTree(object):
         if hit is not None:
             return hit
         data = self.fs._fork_read_at(self.fork, n * self.node_size, self.node_size)
+        if not data:
+            # 空结果不入缓存：fork 的 extent 链可能因为 extents overflow
+            # 自举而变长，现在读不到的节点之后可能读得到
+            return b""
         if len(self._cache) > 256:
             self._cache.clear()
         self._cache[n] = data
@@ -408,6 +429,8 @@ class HfsPlus(object):
         self._cat = None
         self._ext_tree = None
         self._ext_error = None
+        self._ext_index = None          # {(forkType, fileID): [(startBlock, exts)]}
+        self._ext_busy = False          # extents 文件自举时的重入闸
         self._by_parent = None          # 懒加载的 parentID -> [HfsEntry]
         self._vol_name = None
         self.deleted_note = ""
@@ -505,6 +528,18 @@ class HfsPlus(object):
         }
         if self._ext_error:
             d["extents_overflow_note"] = self._ext_error
+        try:
+            segs = self.fork_extents(self.catalog_file, CNID_CATALOG_FILE,
+                                     FORK_DATA)
+            d["catalog_segments"] = {
+                "inline_extents": len(self.catalog_file.extents),
+                "total_segments": len(segs),
+                "from_extents_overflow": len(segs) - len(self.catalog_file.extents),
+                "covered_bytes": sum(l for _, l in segs),
+                "logical_size": self.catalog_file.logical_size,
+            }
+        except Exception as e:
+            d["catalog_segments"] = {"error": str(e)}
         if self._cat is not None and not self._cat.error:
             d["catalog_tree"] = {
                 "node_size": self._cat.node_size,
@@ -539,26 +574,94 @@ class HfsPlus(object):
     def fork_extents(self, fork, file_id=None, fork_type=None):
         """把 fork 展开成 [(字节偏移, 字节长度), ...]（含 extents overflow 续链）
 
-        结果缓存在 Fork._segs 上；extents overflow 文件自己的超出部分无法用
-        自身解析（自举问题），只按内联 8 段处理。
+        HFSPlusForkData 里只有 8 个内联 extent 槽；第 9 段及以后记在
+        extents overflow B 树里。结果缓存在 Fork._segs 上，并记下是用哪组
+        (fileID, forkType) 算出来的——首次调用可能还不知道 fileID（_BTree
+        读头节点时就是这样），那种情况下只能展开内联段，后面拿到 fileID
+        时必须重算，否则「只有内联 8 段」会被缓存钉死。
         """
-        if fork._segs is not None:
+        if fork is self.extents_file:
+            if self._ext_busy and fork._segs is not None:
+                return fork._segs        # 自举迭代中的重入：用当前已展开的段
+            return self._bootstrap_extents_file()
+        want = (file_id, fork_type)
+        if fork._segs is not None and fork._segs_id == want:
             return fork._segs
         segs = [(st * self.block_size, cnt * self.block_size)
                 for (st, cnt) in fork.extents if cnt]
-        if fork.logical_size > sum(l for _, l in segs):
+        need = fork.logical_size - sum(l for _, l in segs)
+        if need > 0:
             if file_id is None:
                 file_id, fork_type = self._special_fork_id(fork)
-            if fork is self.extents_file:
-                file_id = None
             if file_id is not None and fork_type is not None:
                 try:
-                    for (st, cnt) in self._overflow_extents(file_id, fork_type):
-                        segs.append((st * self.block_size, cnt * self.block_size))
+                    known = set(fork.extents)
+                    for (st, cnt) in self._overflow_extents(file_id, fork_type,
+                                                            need):
+                        if (st, cnt) in known:
+                            continue
+                        known.add((st, cnt))
+                        segs.append((st * self.block_size,
+                                     cnt * self.block_size))
+                        need -= cnt * self.block_size
+                        if need <= 0:
+                            break
                 except Exception as e:
                     self._ext_error = str(e)
         fork._segs = segs
+        fork._segs_id = want
         return segs
+
+    def _bootstrap_extents_file(self):
+        """extents overflow 文件自己的 fork：自举定点展开
+
+        extents overflow 文件超过 8 段时，第 9 段及以后记在**它自己**的
+        B 树里（forkType=0、fileID=kHFSExtentsFileID=3）。这里有自举循环，
+        用定点迭代破：先用内联 8 段把树读到能查的程度 → 取到续链 →
+        段变长 → 用变长后的字节流重读树 → 再取，直到段数不再增长（最多 3 轮）。
+        迭代期间用 _ext_busy 挡住递归。
+        """
+        fork = self.extents_file
+        bs = self.block_size
+        segs = [(st * bs, cnt * bs) for (st, cnt) in fork.extents if cnt]
+        self._ext_busy = True
+        try:
+            fork._segs = list(segs)
+            fork._segs_id = ("extents-self", len(segs))
+            for _round in range(3):
+                need = fork.logical_size - sum(l for _, l in segs)
+                if need <= 0:
+                    break
+                tree = self._extents_btree()
+                if tree is None or tree.error:
+                    break
+                self._ext_tree = tree
+                known = set()
+                for (soff, slen) in segs:
+                    known.add((soff // bs, slen // bs))
+                grown = list(segs)
+                for (st, cnt) in self._overflow_extents(
+                        CNID_EXTENTS_FILE, FORK_DATA, need):
+                    if (st, cnt) in known:
+                        continue
+                    known.add((st, cnt))
+                    grown.append((st * bs, cnt * bs))
+                    need -= cnt * bs
+                    if need <= 0:
+                        break
+                if len(grown) == len(segs):
+                    break
+                segs = grown
+                fork._segs = list(segs)
+                fork._segs_id = ("extents-self", len(segs))
+                self._ext_index = None        # 树可能多露出节点，索引作废
+                if self._ext_tree is not None:
+                    self._ext_tree._cache.clear()
+        finally:
+            self._ext_busy = False
+            fork._segs = list(segs)
+            fork._segs_id = ("extents-self", len(segs))
+        return fork._segs
 
     def _fork_read_at(self, fork, off, size):
         if size <= 0 or off < 0:
@@ -612,35 +715,66 @@ class HfsPlus(object):
             if self.extents_file.is_empty():
                 self._ext_error = "卷上没有 extents overflow 文件"
                 return None
-            self._ext_tree = _BTree(self, self.extents_file, "extents")
+            tree = _BTree(self, self.extents_file, "extents")
+            # 构造 _BTree 会读头节点 -> fork_extents -> 自举；自举内部又需要
+            # 一棵树去查续链，那棵树可能已经把 self._ext_tree 填上了。
+            # 谁先建成就留谁，避免白建两棵。
+            if self._ext_tree is None:
+                self._ext_tree = tree
             if self._ext_tree.error:
                 self._ext_error = self._ext_tree.error
         return self._ext_tree
 
-    def _overflow_extents(self, file_id, fork_type):
-        """查 extents overflow B-tree，返回该 fork 的全部补充 extent。
+    def _ext_overflow_index(self):
+        """extents overflow B-tree 的一次性索引
+
+        -> {(forkType, fileID): [(startBlock, [(st, cnt), ...]), ...]}
 
         键 HFSPlusExtentKey{ keyLength u16, forkType u8, pad u8, fileID u32,
-        startBlock u32 }，记录体是 8 个 extent（64 字节）。这里按
-        (forkType, fileID) 前缀顺序收集，不依赖 startBlock 的续接约定。
+        startBlock u32 }（Apple hfs_format.h），keyLength 不含自身 2 字节，
+        所以 klen == 10；记录体是 8 个 HFSPlusExtentDescriptor（64 字节）。
+        同一 fork 的多条记录按 startBlock 递增排列，这个 startBlock 才是
+        「续链位置」的判据——只按 (forkType, fileID) 前缀收集、不看 startBlock
+        的排序，遇到陈旧/乱序记录时会把链拼错。
         """
+        if self._ext_index is not None:
+            return self._ext_index
+        idx = {}
         tree = self._extents_btree()
-        if tree is None:
-            return []
+        if tree is not None and not tree.error:
+            for _n, node, off, klen, dstart, _dend in tree.iter_records():
+                if klen < 10 or off + 12 > len(node):
+                    continue
+                (ftype, _pad, fid, start) = struct.unpack_from(">BBII",
+                                                              node, off + 2)
+                exts = []
+                for i in range(8):
+                    p = dstart + i * 8
+                    if p + 8 > len(node):
+                        break
+                    (st, cnt) = struct.unpack_from(">II", node, p)
+                    if cnt:
+                        exts.append((st, cnt))
+                idx.setdefault((ftype, fid), []).append((start, exts))
+        for lst in idx.values():
+            lst.sort(key=lambda t: t[0])
+        self._ext_index = idx
+        return idx
+
+    def _overflow_extents(self, file_id, fork_type, wanted_bytes=None):
+        """查 extents overflow B-tree，返回该 fork 的全部补充 extent
+
+        wanted_bytes 给出时，累积覆盖够用就停（避免把陈旧记录多算进来）。
+        """
         out = []
-        for _n, node, off, klen, dstart, _dend in tree.iter_records():
-            if klen < 10 or off + 12 > len(node):
-                continue
-            (ftype, _pad, fid, _start) = struct.unpack_from(">BBII", node, off + 2)
-            if ftype != fork_type or fid != file_id:
-                continue
-            for i in range(8):
-                p = dstart + i * 8
-                if p + 8 > len(node):
-                    break
-                (st, cnt) = struct.unpack_from(">II", node, p)
-                if cnt:
-                    out.append((st, cnt))
+        covered = 0
+        for _start, exts in self._ext_overflow_index().get(
+                (fork_type, file_id), ()):
+            for (st, cnt) in exts:
+                out.append((st, cnt))
+                covered += cnt * self.block_size
+            if wanted_bytes is not None and covered >= wanted_bytes:
+                break
         return out
 
     # ================= Catalog B-tree =================
@@ -1018,7 +1152,7 @@ class Hfs(object):
 
     def info(self):
         embed = self.embedded_volume()
-        return {
+        d = {
             "fs": "HFS",
             "signature": "BD",
             "header_offset": VOLUME_HEADER_OFFSET,
@@ -1043,6 +1177,25 @@ class Hfs(object):
             "note": "经典 HFS 已支持 Catalog 遍历与文件读取；"
                     "若该卷是 HFS+ wrapper，请优先用 embedded_volume()",
         }
+        try:
+            size, inline = self.catalog_inline_extents()
+            _size, full = self.catalog_extents()
+            unit = self.alloc_block_size or 512
+            covered = sum(c for _, c in full) * unit
+            covered = min(covered, size) if size else covered
+            d["catalog_fork"] = {
+                "size": size,
+                "inline_extents": len(inline),
+                "extents": full,
+                "covered_bytes": covered,
+                "coverage": round(covered / float(size), 4) if size else None,
+                "from_extents_overflow": len(full) - len(inline),
+            }
+            xsize, xexts = self.extents_overflow_fork()
+            d["extents_overflow_fork"] = {"size": xsize, "extents": xexts}
+        except Exception as e:
+            d["catalog_fork"] = {"error": str(e)}
+        return d
 
     def embedded_volume(self):
         """HFS+ wrapper：返回 (字节偏移, 字节长度)，否则 None"""
@@ -1067,6 +1220,11 @@ class Hfs(object):
     _CAT_FTHD_REC = 4
     _ROOT_CNID = 2
 
+    # extents overflow 文件的 MDB 字段（Inside Macintosh: Files 的 MDB 布局）
+    MDB_XT_FL_SIZE = 0x82       # drXTFlSize  long
+    MDB_XT_EXT_REC = 0x86       # drXTExtRec  3 × (startBlock u16, blockCount u16)
+    XT_KEY_LEN = 7              # HFSExtKey.keyLength（不含自身的 1 字节）
+
     def _note(self, msg):
         if not hasattr(self, "notes") or self.notes is None:
             self.notes = []
@@ -1076,8 +1234,43 @@ class Hfs(object):
         return (self.first_alloc_block * 512
                 + int(blk) * (self.alloc_block_size or 512))
 
+    def _read_extents(self, exts, size):
+        """把 [(起始分配块, 块数)] 读成连续字节（按 size 截断）"""
+        out = bytearray()
+        for st, cnt in exts:
+            if len(out) >= size:
+                break
+            take = min(size - len(out), cnt * (self.alloc_block_size or 512))
+            if take <= 0:
+                break
+            d = self.sub.read(self._ab_off(st), take)
+            out += d + b"\x00" * (take - len(d))
+        return bytes(out[:size])
+
     def catalog_extents(self):
-        """返回 (逻辑大小, [(起始分配块, 块数), ...])"""
+        """返回 (逻辑大小, [(起始分配块, 块数), ...])——含 extents overflow 续链
+
+        MDB 里只放前 3 个 extent（drCTExtRec@0x96）；第 4 个及以后记在
+        extents overflow B 树里，键为 (forkType, fileID, startBlock)，
+        Catalog 的 fileID 是 kHFSCatalogFileID=4、forkType=0（数据 fork）。
+        """
+        size, exts = self.catalog_inline_extents()
+        have = sum(c * (self.alloc_block_size or 512) for _, c in exts)
+        if have < size:
+            known = set(exts)
+            for st, cnt in self.extents_overflow_chain(CNID_CATALOG_FILE,
+                                                       FORK_DATA):
+                if (st, cnt) in known:
+                    continue
+                known.add((st, cnt))
+                exts.append((st, cnt))
+                have += cnt * (self.alloc_block_size or 512)
+                if have >= size:
+                    break
+        return size, exts
+
+    def catalog_inline_extents(self):
+        """只取 MDB 里那 3 个内联 extent"""
         if len(self.mdb) < 0x96 + 12:
             raise ValueError("MDB 太短，读不到 Catalog 的 extent")
         size = struct.unpack_from(">I", self.mdb, 0x92)[0]
@@ -1088,40 +1281,28 @@ class Hfs(object):
                 exts.append((st, cnt))
         return size, exts
 
-    def _read_extents(self, exts, size):
-        out = bytearray()
-        for st, cnt in exts:
-            if len(out) >= size:
-                break
-            take = min(size - len(out), cnt * (self.alloc_block_size or 512))
-            d = self.sub.read(self._ab_off(st), take)
-            out += d + b"\x00" * (take - len(d))
-        return bytes(out[:size])
+    # ---------- extents overflow（经典 HFS） ----------
+    def extents_overflow_fork(self):
+        """extents overflow 文件自身的位置：MDB drXTFlSize@0x82 / drXTExtRec@0x86
 
-    def catalog_bytes(self):
-        """把 Catalog 的前 3 个 extent 读成连续字节
-
-        经典 HFS 的 Catalog 超过 3 个 extent 时，其余 extent 存在 extents
-        溢出文件里。这里不跟进溢出文件，覆盖不足时会记一条 note。
+        字段布局依据 Inside Macintosh: Files 的 MDB 结构：
+            drXTFlSize  long  @0x82 = 130
+            drXTExtRec  3 段   @0x86 = 134
+        每段是 (startBlock u16, blockCount u16)，与 Catalog 的 drCTExtRec 同构。
         """
-        size, exts = self.catalog_extents()
-        if not exts:
-            raise ValueError("Catalog 没有 extent，无法遍历")
-        have = sum(c * (self.alloc_block_size or 512) for _, c in exts)
-        if size > have:
-            self._note("Catalog 声明 %d 字节，前 3 个 extent 只覆盖 %d；"
-                       "溢出 extent 未跟进（需 extents 溢出文件）" % (size, have))
-        return self._read_extents(exts, min(size, have))
+        if len(self.mdb) < self.MDB_XT_EXT_REC + 12:
+            raise ValueError("MDB 太短，读不到 extents overflow 的 extent")
+        size = struct.unpack_from(">I", self.mdb, self.MDB_XT_FL_SIZE)[0]
+        exts = []
+        for i in range(3):
+            st, cnt = struct.unpack_from(">HH", self.mdb,
+                                         self.MDB_XT_EXT_REC + i * 4)
+            if cnt:
+                exts.append((st, cnt))
+        return size, exts
 
-    def _cat_nodes(self):
-        """解析 Catalog B-tree，返回 (node_size, header, [(节点号, 记录列表)])"""
-        data = self.catalog_bytes()
-        if len(data) < 512:
-            raise ValueError("Catalog 太小，不像 B-tree")
-        node_size = None
-        hdr_off = None
-        # nodeSize 就写在头记录里，而头记录的位置又依赖 nodeSize，
-        # 所以按常见取值逐个试探，用「头记录里的 nodeSize 等于试探值」自洽校验。
+    def _btree_probe(self, data):
+        """自洽探测 nodeSize 与头记录偏移：头记录里的 nodeSize 必须等于试探值"""
         for guess in (512, 1024, 2048, 4096, 8192):
             if guess > len(data):
                 continue
@@ -1132,14 +1313,21 @@ class Hfs(object):
                 continue
             ns = struct.unpack_from(">H", data, off0 + 18)[0]
             if ns == guess:
-                node_size = guess
-                hdr_off = off0
-                break
+                return guess, off0
+        return None, None
+
+    def _btree_leaves(self, data):
+        """通用 B 树叶子遍历 -> (node_size, header, [(节点号, [记录字节, ...])])
+
+        Catalog 与 extents overflow 的节点结构相同（BTNodeDescriptor 14 字节、
+        偏移表在节点尾部逆序），只有键格式不同，所以这里只做节点层。
+        """
+        node_size, hdr_off = self._btree_probe(data)
         if node_size is None:
-            raise ValueError("Catalog 头节点里找不到自洽的 nodeSize")
+            raise ValueError("头节点里找不到自洽的 nodeSize")
         b = data[hdr_off:hdr_off + 106]
         if len(b) < 26:
-            raise ValueError("Catalog 头记录不完整")
+            raise ValueError("头记录不完整")
         header = {
             "tree_depth": struct.unpack_from(">H", b, 0)[0],
             "root_node": struct.unpack_from(">I", b, 2)[0],
@@ -1157,7 +1345,7 @@ class Hfs(object):
             guard += 1
             o = n * node_size
             if o + node_size > len(data):
-                self._note("Catalog 叶节点 %d 超出已读范围" % n)
+                self._note("B 树叶节点 %d 超出已读范围" % n)
                 break
             blk = data[o:o + node_size]
             cnt = struct.unpack_from(">H", blk, 10)[0]
@@ -1173,6 +1361,115 @@ class Hfs(object):
             leaves.append((n, recs))
             n = f_link
         return node_size, header, leaves
+
+    def _extents_overflow_bytes(self):
+        """extents overflow 文件的字节流（自身超出 3 段时定点自举展开）"""
+        size, exts = self.extents_overflow_fork()
+        data = self._read_extents(exts, size)
+        # 自举：该文件自己第 4 段及以后记在自己的树里（fileID=3、forkType=0）
+        for _round in range(3):
+            if len(data) >= size:
+                break
+            try:
+                extra = self.extents_overflow_chain(CNID_EXTENTS_FILE, FORK_DATA)
+            except Exception:
+                break
+            known = set(exts)
+            added = False
+            for st, cnt in extra:
+                if (st, cnt) in known:
+                    continue
+                known.add((st, cnt))
+                exts.append((st, cnt))
+                added = True
+            if not added:
+                break
+            data = self._read_extents(exts, size)
+        return data
+
+    def extents_overflow_records(self):
+        """-> {(forkType, fileID): [(startBlock, [(st, cnt), ...]), ...]}
+
+        键 HFSExtKey：
+            keyLength  u8   恒为 7（不含自身这 1 字节）
+            forkType   u8   0x00 = 数据 fork，0xFF = 资源 fork
+            fileID     u32
+            startBlock u16
+        记录体 3 个 HFSExtentRec{ startBlock u16, blockCount u16 } = 12 字节。
+        键里的 startBlock 是该记录第一段 extent 的分配块号，同一 fork 的多条
+        记录按它递增，也就是续链顺序。
+        """
+        if getattr(self, "_xt_cache", None) is not None:
+            return self._xt_cache
+        idx = {}
+        try:
+            data = self._extents_overflow_bytes()
+        except Exception as e:
+            self._note("extents overflow 读不出来：%s" % e)
+            self._xt_cache = idx
+            return idx
+        if len(data) < 512:
+            self._xt_cache = idx
+            return idx
+        try:
+            _ns, _hdr, leaves = self._btree_leaves(data)
+        except Exception as e:
+            self._note("extents overflow 的 B 树解析失败：%s" % e)
+            self._xt_cache = idx
+            return idx
+        for _nid, recs in leaves:
+            for raw in recs:
+                if len(raw) < 1 + self.XT_KEY_LEN + 12:
+                    continue
+                klen = raw[0]
+                if klen < self.XT_KEY_LEN:
+                    continue
+                ftype = raw[1]
+                fid = struct.unpack_from(">I", raw, 2)[0]
+                start = struct.unpack_from(">H", raw, 6)[0]
+                dstart = 1 + klen
+                if dstart % 2:
+                    dstart += 1
+                exts = []
+                for i in range(3):
+                    p = dstart + i * 4
+                    if p + 4 > len(raw):
+                        break
+                    st, cnt = struct.unpack_from(">HH", raw, p)
+                    if cnt:
+                        exts.append((st, cnt))
+                idx.setdefault((ftype, fid), []).append((start, exts))
+        for lst in idx.values():
+            lst.sort(key=lambda t: t[0])
+        self._xt_cache = idx
+        return idx
+
+    def extents_overflow_chain(self, file_id, fork_type):
+        """取某 fork 的续链 extent（按 startBlock 升序）"""
+        out = []
+        for _start, exts in self.extents_overflow_records().get(
+                (fork_type, file_id), ()):
+            out.extend(exts)
+        return out
+
+    def catalog_bytes(self):
+        """把 Catalog 的完整 fork 读成连续字节（含 extents overflow 续链）"""
+        size, exts = self.catalog_extents()
+        if not exts:
+            raise ValueError("Catalog 没有 extent，无法遍历")
+        have = sum(c * (self.alloc_block_size or 512) for _, c in exts)
+        if size > have:
+            self._note("Catalog 声明 %d 字节，%d 个 extent 只覆盖 %d；"
+                       "extents overflow 里也没有更多续链"
+                       % (size, len(exts), have))
+        return self._read_extents(exts, min(size, have))
+
+    def _cat_nodes(self):
+        """解析 Catalog B-tree，返回 (node_size, header, [(节点号, 记录列表)])"""
+        data = self.catalog_bytes()
+        if len(data) < 512:
+            raise ValueError("Catalog 太小，不像 B-tree")
+        return self._btree_leaves(data)
 
     def catalog_records(self):
         """解析出全部 catalog 记录（结果缓存）
@@ -1324,12 +1621,46 @@ class Hfs(object):
             cur = hit.cnid
         return last
 
+    def file_fork_extents(self, d, rsrc=False):
+        """从经典 HFS 文件记录里取 fork 的 extent 列表（含 overflow 续链）
+
+        HFSCatalogFile（Apple hfs_format.h，102 字节）的字段偏移：
+            fileID       u32 @20
+            dataExtents  HFSExtentRecord @74   （3 × {startBlock u16, blockCount u16}）
+            rsrcExtents  HFSExtentRecord @86
+        记录字节流以 recordType 开头，所以这些偏移直接可用。第 4 段及以后
+        在 extents overflow B 树里，键为 (forkType, fileID=kFilNum, startBlock)。
+
+        返回 [] 表示这条记录里没有 extent 信息（合成记录常常只写 stBlk），
+        调用方应退回「首块 + 连续」的读法。
+        """
+        off = 86 if rsrc else 74
+        if len(d) < off + 12:
+            return []
+        exts = []
+        for i in range(3):
+            st, cnt = struct.unpack_from(">HH", d, off + i * 4)
+            if cnt:
+                exts.append((st, cnt))
+        if not exts:
+            return []
+        fid = struct.unpack_from(">I", d, 20)[0] if len(d) >= 24 else 0
+        if fid:
+            known = set(exts)
+            for st, cnt in self.extents_overflow_chain(
+                    fid, FORK_RSRC if rsrc else FORK_DATA):
+                if (st, cnt) in known:
+                    continue
+                known.add((st, cnt))
+                exts.append((st, cnt))
+        return exts
+
     def read_file(self, entry, rsrc=False, limit=None):
         """读文件数据
 
-        经典 HFS 的文件记录里只有「首个分配块 + 逻辑长度」，即数据在分配块上
-        连续存放；超过 3 个 extent 的部分在 extents 溢出文件里，这里不跟进，
-        只会在 self.notes 里记一条。
+        优先按文件记录里的 extent 表读（dataExtents@74 / rsrcExtents@86），
+        3 段不够时接 extents overflow B 树的续链；记录里没有 extent 信息时
+        退回「首个分配块 + 连续读」的老路子（合成记录就是这种）。
         """
         if isinstance(entry, str):
             entry = self.lookup_path(entry)
@@ -1354,6 +1685,15 @@ class Hfs(object):
         if not size:
             return b""
         want = size if limit is None else min(size, limit)
+
+        exts = self.file_fork_extents(d, rsrc)
+        if exts:
+            data = self._read_extents(exts, want)
+            if len(data) < want:
+                self._note("%r 声明 %d 字节，%d 个 extent 只读到 %d"
+                           % (entry.name, want, len(exts), len(data)))
+            return data[:want]
+
         out = bytearray()
         blk = start
         unit = self.alloc_block_size or 512
@@ -1733,6 +2073,355 @@ def _build_hfs_classic(label="HFSVOL", embed=None, with_catalog=False):
     return img
 
 
+def _ext_rec(fork_type, file_id, start_block, exts):
+    """HFS+ 的 extents overflow 记录：HFSPlusExtentKey + 8 个 extent
+
+    键 keyLength u16 = 10（不含自身 2 字节）= forkType(1) + pad(1) +
+    fileID(4) + startBlock(4)；记录体 8 × (startBlock u32, blockCount u32)。
+    """
+    b = bytearray(_p16(10) + bytes([fork_type]) + b"\x00"
+                  + _p32(file_id) + _p32(start_block))
+    for i in range(8):
+        st, cnt = exts[i] if i < len(exts) else (0, 0)
+        b += _p32(st) + _p32(cnt)
+    return bytes(b)
+
+
+def _build_hfs_plus_deep(with_cat_overflow=True):
+    """合成 HFS+ 卷：Catalog 与 extents overflow 都用满 8 个内联 extent 槽
+
+    这就是「超过 8 段」的临界场景：HFSPlusForkData 只有 8 个 extent 槽，
+    两个 fork 都占满，第 9 段只能从 extents overflow B 树里取。
+
+    block_size = 4096，total_blocks = 128：
+        1        allocation file（位图）
+        2..9     extents overflow B-tree 的内联 8 个节点
+        10       extents overflow 的**第 9 段**（只能靠自举定点迭代拿到）
+        20..27   catalog B-tree 的内联 8 个节点
+        40,41    catalog 的第 9、10 段（只能从 extents overflow 拿到）
+        15       big.bin 的第 2 段（记录在 extents overflow 的第 9 段里）
+        60       a.txt 数据
+        61       big.bin 第 1 段（Catalog 里内联）
+        62,63    b.txt 数据（两段）
+    """
+    BS = 4096
+    TOTAL = 128
+    dates = (unix_to_hfs(1714900000), unix_to_hfs(1714900001),
+             unix_to_hfs(1714900002), unix_to_hfs(1714900003),
+             unix_to_hfs(1714900004))
+
+    data_a = b"deep a\n"
+    data_b = bytes(((i * 7 + 1) & 0xFF) for i in range(BS + 100))
+    data_big = bytes(((i * 11 + 3) & 0xFF) for i in range(2 * BS))
+
+    img = _Mem(b"\x00" * (BS * TOTAL))
+
+    # ---- Catalog 记录（9 条，按 (parentID, 名字) 排序） ----
+    recs = [
+        (_cat_key(CNID_ROOT_FOLDER, ""),
+         _rec_thread(CNID_ROOT_FOLDER, "folder", CNID_ROOT_PARENT, "DEEPTEST")),
+        (_cat_key(CNID_ROOT_FOLDER, "bigdir"), _rec_folder(16, dates, valence=3)),
+        (_cat_key(16, ""), _rec_thread(16, "folder", CNID_ROOT_FOLDER, "bigdir")),
+        (_cat_key(16, "a.txt"),
+         _rec_file(17, dates, _fork_bytes([(60, 1)], len(data_a)),
+                   _fork_bytes([], 0))),
+        (_cat_key(16, "b.txt"),
+         _rec_file(18, dates, _fork_bytes([(62, 1), (63, 1)], len(data_b)),
+                   _fork_bytes([], 0))),
+        (_cat_key(16, "big.bin"),
+         _rec_file(19, dates, _fork_bytes([(61, 1)], len(data_big)),
+                   _fork_bytes([], 0))),
+        (_cat_key(17, ""), _rec_thread(17, "file", 16, "a.txt")),
+        (_cat_key(18, ""), _rec_thread(18, "file", 16, "b.txt")),
+        (_cat_key(19, ""), _rec_thread(19, "file", 16, "big.bin")),
+    ]
+    payload = [k + d for k, d in recs]
+    leaf_a = payload[:2]          # 根线程 + bigdir 目录
+    leaf_b = payload[2:]          # 3 个文件 + 3 条线程（只有跟进续链才看得到）
+
+    cat_header = _pack_node(BS, _BTree.KIND_HEADER, 0,
+                            [_bt_header_rec(BS, 1, 1, 9, 1, len(payload), 10),
+                             b"\x00" * 128, b"\xFF" * 32])
+    cat_leaf_a = _pack_node(BS, _BTree.KIND_LEAF, 1, leaf_a, f_link=9)
+    cat_leaf_b = _pack_node(BS, _BTree.KIND_LEAF, 1, leaf_b, b_link=1)
+    # 节点 N 落在第 N 块上（1 块 1 个节点）：节点 0..7 = 内联 8 段（块 20..27），
+    # 节点 8、9 = 第 9、10 段（块 40、41）
+    img.write(20 * BS, cat_header)
+    img.write(21 * BS, cat_leaf_a)
+    for n in range(2, 8):
+        img.write((20 + n) * BS, _pack_node(BS, _BTree.KIND_LEAF, 1, []))
+    img.write(40 * BS, _pack_node(BS, _BTree.KIND_LEAF, 1, []))
+    img.write(41 * BS, cat_leaf_b)
+
+    # ---- extents overflow B-tree ----
+    ext_recs = []
+    if with_cat_overflow:
+        ext_recs.append(_ext_rec(FORK_DATA, CNID_CATALOG_FILE, 11,
+                                 [(40, 1), (41, 1)]))
+    ext_recs.append(_ext_rec(FORK_DATA, CNID_EXTENTS_FILE, 8, [(10, 1)]))
+    # 诱饵：Catalog 的**资源** fork 记录、a.txt 的续链记录，都不该并进 Catalog
+    # 的数据 fork
+    ext_recs.append(_ext_rec(FORK_RSRC, CNID_CATALOG_FILE, 11, [(50, 1)]))
+    ext_recs.append(_ext_rec(FORK_DATA, 17, 3, [(70, 1)]))
+    deep_rec = _ext_rec(FORK_DATA, 19, 15, [(15, 1)])
+
+    img.write(2 * BS, _pack_node(BS, _BTree.KIND_HEADER, 0,
+                                 [_bt_header_rec(BS, 1, 1, 8, 1,
+                                                 len(ext_recs) + 1, 9),
+                                  b"\x00" * 128, b"\xFF" * 32]))
+    img.write(3 * BS, _pack_node(BS, _BTree.KIND_LEAF, 1, ext_recs, f_link=8))
+    img.write(10 * BS, _pack_node(BS, _BTree.KIND_LEAF, 1, [deep_rec]))
+
+    # ---- 分配位图：块 0..70 已用 ----
+    bitmap = bytearray(BS)
+    for b in range(71):
+        bitmap[b // 8] |= 0x80 >> (b % 8)
+    img.write(1 * BS, bytes(bitmap))
+
+    # ---- 文件数据 ----
+    img.write(60 * BS, data_a)
+    img.write(61 * BS, data_big[:BS])
+    img.write(15 * BS, data_big[BS:])
+    img.write(62 * BS, data_b[:BS])
+    img.write(63 * BS, data_b[BS:])
+
+    # ---- 卷头 ----
+    cat_exts = [(20 + i, 1) for i in range(8)]              # 8 个槽全满
+    ext_exts = [(2 + i, 1) for i in range(8)]               # 8 个槽全满
+    vh = _mk_volume_header(
+        HFS_PLUS_SIG, 4, BS, TOTAL, TOTAL - 71, 3, 2, 20,
+        (dates[0], dates[0], 0, dates[0]),
+        _fork_bytes([(1, 1)], BS),
+        _fork_bytes(ext_exts, 9 * BS),                      # 逻辑 9 块
+        _fork_bytes(cat_exts, 10 * BS))                     # 逻辑 10 块
+    img.write(VOLUME_HEADER_OFFSET, vh)
+    img.write(BS * TOTAL - 1024, vh)
+    return img
+
+
+def _hfs_key(par, name):
+    """经典 HFS 的 Catalog 键：keyLength u8 = 36，parentID u32 + Str31"""
+    nb = (name or "").encode("mac_roman")
+    b = bytearray(1 + 36)
+    b[0] = 36
+    struct.pack_into(">I", b, 1, par)
+    b[5] = len(nb)
+    b[6:6 + len(nb)] = nb
+    return bytes(b)
+
+
+def _hfs_rec(par, name, rtype, body=b""):
+    out = bytearray(_hfs_key(par, name))
+    if len(out) % 2:
+        out += b"\x00"
+    out.append(rtype)
+    out += body
+    return bytes(out)
+
+
+def _hfs_thd(par, nm):
+    nb = nm.encode("mac_roman")
+    b = bytearray(37)
+    struct.pack_into(">I", b, 1, par)
+    b[5] = len(nb)
+    b[6:6 + len(nb)] = nb
+    return bytes(b)
+
+
+def _hfs_dir_body(valence=0):
+    b = bytearray(40)
+    struct.pack_into(">H", b, 1, 0)
+    struct.pack_into(">H", b, 3, valence)
+    return bytes(b)
+
+
+def _hfs_fil_body(st, ln):
+    b = bytearray(52)
+    struct.pack_into(">H", b, 1, 0)
+    struct.pack_into(">I", b, 19, 0)
+    struct.pack_into(">H", b, 23, st)
+    struct.pack_into(">I", b, 25, ln)
+    struct.pack_into(">I", b, 29, ln)
+    return bytes(b)
+
+
+def _hfs_fil_body_x(cnid, logical, exts, rsrc_exts=(), st=0):
+    """完整的 HFSCatalogFile（记录数据共 102 字节，带 fileID 与 extent 表）
+
+    Apple hfs_format.h 的 struct HFSCatalogFile 偏移（相对 recordType）：
+        fileID@20  dataStartBlock@24  dataLogicalSize@26  dataPhysicalSize@30
+        rsrcStartBlock@34  rsrcLogicalSize@36  dataExtents@74  rsrcExtents@86
+    `_hfs_rec` 会在记录体前面插 1 字节 recordType，所以这里写 body 时要整体
+    前移一格（body[i-1] 最终落在记录数据的第 i 字节）。读侧
+    `file_fork_extents` 用的是记录数据里的真实偏移，不带这 1 字节偏差。
+    """
+    b = bytearray(101)
+    b[1] = 0                                   # flags（记录数据 @2）
+    struct.pack_into(">I", b, 19, cnid)        # @20
+    struct.pack_into(">H", b, 23, st)          # @24
+    struct.pack_into(">I", b, 25, logical)     # @26
+    struct.pack_into(">I", b, 29, logical)     # @30
+    for i in range(3):
+        e = exts[i] if i < len(exts) else (0, 0)
+        struct.pack_into(">HH", b, 73 + i * 4, e[0], e[1])     # @74
+    for i in range(3):
+        e = rsrc_exts[i] if i < len(rsrc_exts) else (0, 0)
+        struct.pack_into(">HH", b, 85 + i * 4, e[0], e[1])     # @86
+    return bytes(b)
+
+
+def _hfs_node(node_size, kind, height, payloads, f_link=0, b_link=0):
+    blk = bytearray(node_size)
+    struct.pack_into(">IIbBHH", blk, 0, f_link, b_link, kind, height,
+                     len(payloads), 0)
+    pos = 14
+    offs = []
+    for p in payloads:
+        offs.append(pos)
+        blk[pos:pos + len(p)] = p
+        pos += len(p)
+        if pos % 2:
+            pos += 1
+    for i, o in enumerate(offs):
+        struct.pack_into(">H", blk, node_size - 2 * (i + 1), o)
+    return bytes(blk)
+
+
+def _hfs_bt_header(node_size, root, first_leaf, last_leaf, depth,
+                   leaf_recs, total):
+    hdr = bytearray(106)
+    struct.pack_into(">H", hdr, 0, depth)
+    struct.pack_into(">I", hdr, 2, root)
+    struct.pack_into(">I", hdr, 6, leaf_recs)
+    struct.pack_into(">I", hdr, 10, first_leaf)
+    struct.pack_into(">I", hdr, 14, last_leaf)
+    struct.pack_into(">H", hdr, 18, node_size)
+    struct.pack_into(">H", hdr, 20, 37)
+    struct.pack_into(">I", hdr, 22, total)
+    return bytes(hdr)
+
+
+def _hfs_ext_rec(fork_type, file_id, start_block, exts):
+    """经典 HFS 的 extents overflow 记录
+
+    键 HFSExtKey：keyLength u8 = 7（不含自身 1 字节）= forkType(1) +
+    fileID(4) + startBlock(2)，共 8 字节；记录体 3 × HFSExtentRec
+    { startBlock u16, blockCount u16 } = 12 字节。
+    """
+    b = bytearray(1 + 7)
+    b[0] = 7
+    b[1] = fork_type
+    struct.pack_into(">I", b, 2, file_id)
+    struct.pack_into(">H", b, 6, start_block)
+    for i in range(3):
+        st, cnt = exts[i] if i < len(exts) else (0, 0)
+        b += struct.pack(">HH", st, cnt)
+    return bytes(b)
+
+
+def _build_hfs_classic_multi(with_overflow=True):
+    """合成经典 HFS 卷：Catalog 跨 5 个 extent
+
+    MDB 的 drCTExtRec 只放得下 3 段；第 4、5 段记在 extents overflow
+    B 树里（键 forkType=0 / fileID=kHFSCatalogFileID=4 / startBlock）。
+
+    分配块 4096 字节、基准 drAlBlSt=2（即卷内偏移 1024 起）：
+        1,4,7       Catalog 前 3 段（MDB 内联）—— 节点 0..11
+        10,13       Catalog 第 4、5 段（extents overflow 续链）—— 节点 12..19
+        20          extents overflow B 树（头节点 + 叶节点，各 512 字节）
+        2,3,4,5     四个文件的数据
+    """
+    img = _Mem(b"\x00" * (128 * 1024))
+    mdb = bytearray(254)
+    label = "MULTI"
+    struct.pack_into(">H", mdb, 0, HFS_SIG)
+    struct.pack_into(">II", mdb, 2, unix_to_hfs(1000000000),
+                     unix_to_hfs(1000000123))
+    struct.pack_into(">H", mdb, 10, 0x0100)
+    struct.pack_into(">HHH", mdb, 12, 4, 4, 5)
+    struct.pack_into(">HII", mdb, 18, 32, 4096, 65536)
+    struct.pack_into(">H", mdb, 28, 2)                  # drAlBlSt
+    struct.pack_into(">IH", mdb, 30, 4096, 12)
+    mdb[36] = len(label)
+    mdb[37:37 + len(label)] = label.encode("mac_roman")
+    struct.pack_into(">I", mdb, 64, unix_to_hfs(1000000200))
+    struct.pack_into(">HIIIH", mdb, 68, 1, 99, 65536, 65536, 1)
+    struct.pack_into(">II", mdb, 84, 4, 1)              # 4 文件 / 1 目录
+
+    def _ab(n):
+        return 2 * 512 + n * 4096
+
+    texts = {"alpha.txt": b"alpha content\n",
+             "beta.txt": b"beta content\n",
+             "gamma.txt": b"gamma content\n",
+             "delta.txt": b"delta content\n"}
+    big_a = bytes(((i * 17 + 5) & 0xFF) for i in range(4096))
+    big_b = bytes(((i * 29 + 9) & 0xFF) for i in range(4096))
+
+    NODE = 1024
+    recs_a = [
+        _hfs_rec(2, "", 3, _hfs_thd(1, label)),         # 根目录线程
+        _hfs_rec(1, label, 1, _hfs_dir_body(5)),        # 根目录本身
+        _hfs_rec(2, "alpha.txt", 2,
+                 _hfs_fil_body(2, len(texts["alpha.txt"]))),
+        _hfs_rec(2, "beta.txt", 2,
+                 _hfs_fil_body(3, len(texts["beta.txt"]))),
+        # big.dat：内联 1 段（块 30）+ 溢出续链 1 段（块 31），共 8192 字节
+        _hfs_rec(2, "big.dat", 2,
+                 _hfs_fil_body_x(20, 8192, [(30, 1)], st=30)),
+    ]
+    recs_b = [
+        _hfs_rec(2, "delta.txt", 2,
+                 _hfs_fil_body(5, len(texts["delta.txt"]))),
+        _hfs_rec(2, "gamma.txt", 2,
+                 _hfs_fil_body(4, len(texts["gamma.txt"]))),
+    ]
+    total_recs = len(recs_a) + len(recs_b)
+
+    cat = bytearray()
+    cat += _hfs_node(NODE, 2, 0, [_hfs_bt_header(NODE, 1, 1, 19, 2,
+                                               total_recs, 20)])
+    # 节点 0 = 头节点；节点 1..19 = 叶子（1 在块 1，19 在块 13，中间是空叶）
+    for n in range(1, 20):
+        if n == 1:
+            cat += _hfs_node(NODE, -1, 1, recs_a, f_link=19)
+        elif n == 19:
+            cat += _hfs_node(NODE, -1, 1, recs_b, b_link=1)
+        else:
+            cat += _hfs_node(NODE, -1, 1, [])
+    assert len(cat) == 20 * NODE
+    for i, blk in enumerate((1, 4, 7, 10, 13)):
+        img.write(_ab(blk), cat[i * 4096:(i + 1) * 4096])
+
+    # ---- extents overflow B 树（块 20）----
+    xt = bytearray()
+    xt += _hfs_node(512, 2, 0, [_hfs_bt_header(512, 1, 1, 1, 1,
+                                              2 if with_overflow else 1, 2)])
+    recs_xt = [_hfs_ext_rec(FORK_DATA, CNID_CATALOG_FILE, 10,
+                            [(10, 1), (13, 1)] if with_overflow else [])]
+    if with_overflow:
+        # big.dat 的续链：fileID = 文件记录里的 filFlNum = 20
+        recs_xt.append(_hfs_ext_rec(FORK_DATA, 20, 31, [(31, 1)]))
+    xt += _hfs_node(512, -1, 1, recs_xt)
+    img.write(_ab(20), xt)
+
+    # 数据块编号与记录里的 stBlk 一一对应：alpha=2 beta=3 gamma=4 delta=5
+    for nm, blk in (("alpha.txt", 2), ("beta.txt", 3),
+                    ("gamma.txt", 4), ("delta.txt", 5)):
+        img.write(_ab(blk), texts[nm])
+    img.write(_ab(30), big_a)
+    img.write(_ab(31), big_b)
+
+    struct.pack_into(">I", mdb, 0x92, 5 * 4096)          # drCTFlSize
+    struct.pack_into(">HH", mdb, 0x96, 1, 1)             # drCTExtRec[0]
+    struct.pack_into(">HH", mdb, 0x9A, 4, 1)             # drCTExtRec[1]
+    struct.pack_into(">HH", mdb, 0x9E, 7, 1)             # drCTExtRec[2]
+    struct.pack_into(">I", mdb, 0x82, 1024)              # drXTFlSize
+    struct.pack_into(">HH", mdb, 0x86, 20, 1)            # drXTExtRec[0]
+    img.write(VOLUME_HEADER_OFFSET, bytes(mdb))
+    return img
+
+
 def _selftest():
     ok = 0
 
@@ -1871,6 +2560,108 @@ def _selftest():
     wrap = Hfs(_build_hfs_classic(embed=(4, 40)))
     ck(wrap.embedded_volume() == (4 * 4096, 40 * 4096),
        "HFS+ wrapper 内嵌卷定位", wrap.embedded_volume())
+
+    # ============================================================
+    # Catalog fork 超过内联 extent 上限（HFS+ 8 段 / 经典 HFS 3 段）
+    # ============================================================
+    print("\n[HFS+ Catalog 超出 8 个内联 extent]")
+    deep = HfsPlus(_build_hfs_plus_deep())
+    cat_segs = deep.fork_extents(deep.catalog_file, CNID_CATALOG_FILE, FORK_DATA)
+    ck(len(deep.catalog_file.extents) == 8 and len(cat_segs) == 10,
+       "Catalog 内联 8 段 + overflow 2 段 = 10 段", len(cat_segs))
+    ck(len(deep.read_fork(deep.catalog_file)) == 10 * 4096,
+       "Catalog fork 读满 40960 字节", len(deep.read_fork(deep.catalog_file)))
+    ck(deep.info()["catalog_tree"]["leaf_records"] == 9,
+       "catalog 头记录 leafRecords = 9",
+       deep.info()["catalog_tree"]["leaf_records"])
+
+    root_d = deep.listdir()
+    ck([e.name for e in root_d] == ["bigdir"], "根目录 = ['bigdir']",
+       [e.name for e in root_d])
+    kids_d = sorted(e.name for e in deep.listdir(root_d[0]))
+    ck(kids_d == ["a.txt", "b.txt", "big.bin"],
+       "bigdir 下 3 项（记录落在第 9、10 段上，只有跟进续链才看得到）", kids_d)
+    by_d = {e.name: e for e in deep.listdir(root_d[0])}
+    ck(deep.read_file(by_d["a.txt"]) == b"deep a\n", "a.txt 内容")
+    big_d = deep.read_file(by_d["big.bin"])
+    ck(big_d == bytes(((i * 11 + 3) & 0xFF) for i in range(2 * 4096)),
+       "big.bin 8192 字节：内联 1 段 + 记录在 extents 文件第 9 段的 1 段",
+       len(big_d))
+
+    # 诱饵记录（Catalog 资源 fork、a.txt 的续链）不得混进 Catalog 数据 fork
+    ck(cat_segs[8:] == [(40 * 4096, 4096), (41 * 4096, 4096)],
+       "续链段落在块 40、41（未混入 forkType=0xFF 或 fileID=17 的诱饵）",
+       cat_segs[8:])
+
+    # extents overflow 文件自身超过 8 段：定点自举
+    ext_segs = deep.fork_extents(deep.extents_file)
+    ck(len(ext_segs) == 9, "extents 文件自举后 9 段（第 9 段来自它自己的树）",
+       len(ext_segs))
+    ck(len(deep.read_fork(deep.extents_file)) == 9 * 4096,
+       "extents 文件读满 36864 字节", len(deep.read_fork(deep.extents_file)))
+    ck(len(deep._overflow_extents(19, FORK_DATA)) == 1,
+       "第 9 段里的 (19, data) 记录被索引到",
+       deep._overflow_extents(19, FORK_DATA))
+
+    # ---- 修复前的对照：不提供 Catalog 的 overflow 记录 ----
+    before = HfsPlus(_build_hfs_plus_deep(with_cat_overflow=False))
+    segs_b = before.fork_extents(before.catalog_file, CNID_CATALOG_FILE, FORK_DATA)
+    ck(len(segs_b) == 8, "对照：只有内联 8 段", len(segs_b))
+    cov_b = len(before.read_fork(before.catalog_file))
+    ck(cov_b == 8 * 4096, "对照：Catalog 只能读到 32768 字节", cov_b)
+    ck(sorted(e.name for e in before.listdir(before.listdir()[0])) == [],
+       "对照：bigdir 下 0 项（叶节点 9 在够不到的段上）")
+    print("    Catalog 覆盖率：修复前 %d/%d = %.1f%%  ->  修复后 %d/%d = 100%%"
+          % (cov_b, 10 * 4096, 100.0 * cov_b / (10 * 4096),
+             len(deep.read_fork(deep.catalog_file)), 10 * 4096))
+
+    print("\n[经典 HFS Catalog 超出 3 个内联 extent]")
+    multi = Hfs(_build_hfs_classic_multi())
+    size_c, inline_c = multi.catalog_inline_extents()
+    size_f, full_c = multi.catalog_extents()
+    ck(size_c == 5 * 4096 and len(inline_c) == 3,
+       "MDB 只内联 3 段、Catalog 逻辑 20480 字节",
+       (size_c, inline_c))
+    ck(len(full_c) == 5, "内联 3 段 + extents overflow 2 段 = 5 段", full_c)
+    ck(multi.extents_overflow_chain(CNID_CATALOG_FILE, FORK_DATA)
+       == [(10, 1), (13, 1)],
+       "extents overflow 键 (forkType=0, fileID=4) 取到第 4、5 段",
+       multi.extents_overflow_chain(CNID_CATALOG_FILE, FORK_DATA))
+    ck(len(multi.catalog_bytes()) == size_f, "Catalog 读满 20480 字节",
+       len(multi.catalog_bytes()))
+
+    names_m = sorted(e.name for e in multi.listdir())
+    ck(names_m == ["alpha.txt", "beta.txt", "big.dat", "delta.txt", "gamma.txt"],
+       "根目录 5 项（delta/gamma 的记录在块 13 上的叶节点 19）", names_m)
+    ck(multi.read_file("gamma.txt") == b"gamma content\n",
+       "gamma.txt 内容（读记录即需完整 Catalog）")
+    # 文件级 fork：内联 1 段 + extents overflow 续链 1 段
+    ch_m = multi.catalog_header()
+    ck(ch_m["node_size"] == 1024 and ch_m["first_leaf"] == 1
+       and ch_m["last_leaf"] == 19, "Catalog 头记录", ch_m)
+    big_rec = multi._find_record(2, "big.dat")
+    ck(multi.file_fork_extents(big_rec["data"]) == [(30, 1), (31, 1)],
+       "big.dat 文件 fork = 内联 1 段 + 续链 1 段",
+       multi.file_fork_extents(big_rec["data"]))
+    want_big = (bytes(((i * 17 + 5) & 0xFF) for i in range(4096))
+                + bytes(((i * 29 + 9) & 0xFF) for i in range(4096)))
+    ck(multi.read_file("big.dat") == want_big,
+       "big.dat 8192 字节：第 2 段来自 extents overflow（fileID=20）",
+       len(multi.read_file("big.dat")))
+
+    # ---- 修复前的对照 ----
+    multi_b = Hfs(_build_hfs_classic_multi(with_overflow=False))
+    _sz, segs_ib = multi_b.catalog_extents()
+    covi = len(multi_b.catalog_bytes())
+    names_b = sorted(e.name for e in multi_b.listdir())
+    ck(len(segs_ib) == 3 and covi == 3 * 4096,
+       "对照：3 段 / 12288 字节", (len(segs_ib), covi))
+    ck(names_b == ["alpha.txt", "beta.txt", "big.dat"],
+       "对照：只能列出前 3 项（delta/gamma 所在叶子够不到）", names_b)
+    print("    Catalog 覆盖率：修复前 %d/%d = %.1f%%  ->  修复后 %d/%d = 100%%"
+          % (covi, 5 * 4096, 100.0 * covi / (5 * 4096),
+             len(multi.catalog_bytes()), 5 * 4096))
+    print("    可见目录项：修复前 3 -> 修复后 5（叶节点 1/2 -> 2/2）")
 
     print("\n" + "=" * 68)
     print("自检通过：%d 项断言" % ok)

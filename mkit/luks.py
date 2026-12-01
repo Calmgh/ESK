@@ -12,7 +12,9 @@
     ✓ 枚举密钥槽（哪些是激活的、PBKDF2 迭代次数、盐）
     ✓ 解析 LUKS2 的 JSON 元数据（cipher / pbkdf / slots / segments）
     ✓ LUKS1 口令解锁：PBKDF2 → 密钥材料解密 → AF_merge → mk_digest 校验
-    ✓ LUKS2 口令解锁：仅 pbkdf2 类型的 keyslot（Argon2 抛 NotImplementedError）
+    ✓ LUKS2 口令解锁：pbkdf2 keyslot，以及 argon2i / argon2id（argon2d 也顺手做了）
+      Argon2 是零第三方依赖的纯 Python 实现（RFC 9106，只用 hashlib.blake2b 做
+      BLAKE2b，内存填充与压缩函数 G 全部本地实现）
     ✓ 用解出的 master key 解密/加密数据扇区（AES-XTS / AES-CBC）
     ✗ 不支持 keyring / token / 恢复密码等非口令方式
 
@@ -35,7 +37,11 @@
     没有用真实 cryptsetup 创建的 LUKS1/LUKS2 镜像做过回归——手边没有可用样本，
     全部验证来自本文件自造的合成镜像 + 独立实现交叉对拍（NIST CAVP XTS 向量曾用
     cryptography 的 modes.XTS 复核）。因此「能解开真实卷」仍需实测确认；
-    对真实卷解不开时应怀疑：cipher/mode 变体、Argon2、keyslot 类型，而不是密码。
+    对真实卷解不开时应怀疑：cipher/mode 变体、keyslot 类型，而不是密码。
+    Argon2 本身有官方背书（RFC 9106 §5 的 Argon2d/i/id 三条向量 +
+    phc-winner-argon2 的 m=256KiB / m=64MiB 向量），但**真实 LUKS2 卷的
+    argon2 keyslot 尚未实测**；大内存 keyslot（cryptsetup 默认 memory≈1GiB）
+    用纯 Python 跑会非常慢，这是实现方式决定的，不是参数错。
 """
 
 import hashlib
@@ -55,6 +61,7 @@ __all__ = [
     "Luks", "detect", "describe",
     "af_merge", "af_split", "diffuse",
     "xts_encrypt", "xts_decrypt", "xts_alpha", "sector_tweak",
+    "argon2", "argon2_type_name",
     "SECTOR_SIZE", "LUKS_STRIPES",
 ]
 
@@ -315,6 +322,240 @@ def _pbkdf2(passphrase, salt, iterations, dklen, hash_name="sha256"):
         raise ValueError("PBKDF2 无法使用哈希 %r: %s" % (name, exc))
 
 
+# ------------------------------------------------------------
+# Argon2（RFC 9106）——LUKS2 的 argon2i / argon2id keyslot 用它
+# ------------------------------------------------------------
+# 只用标准库的 hashlib.blake2b 做 BLAKE2b，内存填充与压缩函数 G 全部本地实现。
+# 官方验证：RFC 9106 §5.1~5.3 的 Argon2d / Argon2i / Argon2id 三条向量，
+# 加 phc-winner-argon2 参考实现的 m=256KiB 与 m=64MiB 向量（见文件末尾自检）。
+_M64 = (1 << 64) - 1
+
+ARGON2_VERSION = 0x13
+ARGON2_TYPES = {"d": 0, "i": 1, "id": 2}
+_argon2_blake2b = hashlib.blake2b
+
+
+def _a2_fbla(x, y):
+    """fBlaMka(x, y) = x + y + 2 * (low32(x) * low32(y))"""
+    return (x + y + 2 * (x & 0xFFFFFFFF) * (y & 0xFFFFFFFF)) & _M64
+
+
+def _a2_rotr(x, n):
+    return ((x >> n) | (x << (64 - n))) & _M64
+
+
+def _a2_g(v, a, b, c, d):
+    """Argon2 压缩函数里的改进型 BLAKE2b G（带乘法的 fBlaMka）"""
+    va, vb, vc, vd = v[a], v[b], v[c], v[d]
+    va = _a2_fbla(va, vb)
+    vd = _a2_rotr(vd ^ va, 32)
+    vc = _a2_fbla(vc, vd)
+    vb = _a2_rotr(vb ^ vc, 24)
+    va = _a2_fbla(va, vb)
+    vd = _a2_rotr(vd ^ va, 16)
+    vc = _a2_fbla(vc, vd)
+    vb = _a2_rotr(vb ^ vc, 63)
+    v[a], v[b], v[c], v[d] = va, vb, vc, vd
+
+
+def _a2_round16(v, i0, i1, i2, i3, i4, i5, i6, i7,
+                i8, i9, i10, i11, i12, i13, i14, i15):
+    _a2_g(v, i0, i4, i8, i12)
+    _a2_g(v, i1, i5, i9, i13)
+    _a2_g(v, i2, i6, i10, i14)
+    _a2_g(v, i3, i7, i11, i15)
+    _a2_g(v, i0, i5, i10, i15)
+    _a2_g(v, i1, i6, i11, i12)
+    _a2_g(v, i2, i7, i8, i13)
+    _a2_g(v, i3, i4, i9, i14)
+
+
+def _a2_fill_block(prev, ref, cur):
+    """G(X, Y)：R = X ⊕ Y，先按行再按列做 P，最后与 (cur? R⊕cur : R) 异或"""
+    r = [p ^ q for p, q in zip(prev, ref)]
+    if cur is None:
+        tmp = r[:]
+    else:
+        tmp = [t ^ c for t, c in zip(r, cur)]
+    v = r
+    for i in range(8):
+        b = 16 * i
+        _a2_round16(v, b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7,
+                    b + 8, b + 9, b + 10, b + 11, b + 12, b + 13, b + 14, b + 15)
+    for i in range(8):
+        b = 2 * i
+        _a2_round16(v, b, b + 1, b + 16, b + 17, b + 32, b + 33, b + 48, b + 49,
+                    b + 64, b + 65, b + 80, b + 81, b + 96, b + 97, b + 112, b + 113)
+    return [t ^ q for t, q in zip(tmp, v)]
+
+
+def _a2_h_prime(x, outlen):
+    """可变长哈希 H'（RFC 9106 §3.3）"""
+    pre = struct.pack("<I", outlen) + x
+    if outlen <= 64:
+        return _argon2_blake2b(pre, digest_size=outlen).digest()
+    v = _argon2_blake2b(pre, digest_size=64).digest()
+    out = bytearray(v[:32])
+    remain = outlen - 32
+    while remain > 64:
+        v = _argon2_blake2b(v, digest_size=64).digest()
+        out += v[:32]
+        remain -= 32
+    out += _argon2_blake2b(v, digest_size=remain).digest()
+    return bytes(out)
+
+
+def _a2_block(raw):
+    return list(struct.unpack("<128Q", raw))
+
+
+def _a2_index_alpha(p, s, idx, pseudo, same_lane, seg_len, lane_len):
+    """把伪随机数映射到参考块下标（RFC 9106 §3.4.1.3 的 index_alpha）"""
+    if p == 0:
+        if s == 0:
+            area = idx - 1
+        elif same_lane:
+            area = s * seg_len + idx - 1
+        else:
+            area = s * seg_len + (-1 if idx == 0 else 0)
+    elif same_lane:
+        area = lane_len - seg_len + idx - 1
+    else:
+        area = lane_len - seg_len + (-1 if idx == 0 else 0)
+    rel = pseudo & 0xFFFFFFFF
+    rel = (rel * rel) >> 32
+    rel = area - 1 - ((area * rel) >> 32)
+    start = 0
+    if p != 0:
+        start = 0 if s == 3 else (s + 1) * seg_len
+    return (start + rel) % lane_len
+
+
+_A2_ZERO = [0] * 128
+
+
+def _a2_next_addresses(addr, inp):
+    inp[6] = (inp[6] + 1) & _M64
+    first = _a2_fill_block(_A2_ZERO, inp, None)
+    addr[:] = _a2_fill_block(_A2_ZERO, first, None)
+
+
+def argon2(passphrase, salt, time_cost=3, memory_kib=65536, lanes=4, outlen=32,
+           type="id", version=ARGON2_VERSION, secret=b"", associated=b""):
+    """Argon2d / Argon2i / Argon2id（RFC 9106，version 0x13）
+
+    type: "d" / "i" / "id"（也接受 0 / 1 / 2）。
+    memory_kib 是块数（每块 1 KiB）——LUKS2 的 keyslot 把同一字段叫 memory。
+    """
+    if isinstance(type, int):
+        typ = int(type)
+    else:
+        key = str(type or "id").strip().lower()
+        if key not in ARGON2_TYPES:
+            raise ValueError("未知的 Argon2 类型 %r（只认 d / i / id）" % (type,))
+        typ = ARGON2_TYPES[key]
+    pwd = _as_bytes(passphrase)
+    salt = bytes(salt)
+    secret = bytes(secret or b"")
+    associated = bytes(associated or b"")
+    lanes = int(lanes)
+    t = int(time_cost)
+    outlen = int(outlen)
+    if lanes < 1 or t < 1 or outlen < 4:
+        raise ValueError("Argon2 参数非法：lanes=%d time=%d outlen=%d"
+                         % (lanes, t, outlen))
+
+    m_cost = int(memory_kib)
+    if m_cost < 8 * lanes:
+        m_cost = 8 * lanes
+    seg_len = m_cost // (lanes * 4)
+    nblocks = seg_len * lanes * 4
+    lane_len = seg_len * 4
+
+    h0 = _argon2_blake2b(
+        struct.pack("<6I", lanes, outlen, m_cost, t, int(version), typ)
+        + struct.pack("<I", len(pwd)) + pwd
+        + struct.pack("<I", len(salt)) + salt
+        + struct.pack("<I", len(secret)) + secret
+        + struct.pack("<I", len(associated)) + associated,
+        digest_size=64).digest()
+
+    mem = [None] * nblocks
+    for lane in range(lanes):
+        mem[lane * lane_len] = _a2_block(_a2_h_prime(h0 + struct.pack("<II", 0, lane), 1024))
+        mem[lane * lane_len + 1] = _a2_block(_a2_h_prime(h0 + struct.pack("<II", 1, lane), 1024))
+
+    for p in range(t):
+        for s in range(4):
+            # 数据无关寻址：Argon2i 全程；Argon2id 只在第一趟的前两个 slice
+            independent = (typ == 1) or (typ == 2 and p == 0 and s < 2)
+            start = 2 if (p == 0 and s == 0) else 0
+            for lane in range(lanes):
+                if independent:
+                    inp = [0] * 128
+                    inp[0], inp[1], inp[2] = p, lane, s
+                    inp[3], inp[4], inp[5] = nblocks, t, typ
+                    addr = [0] * 128
+                    if p == 0 and s == 0:
+                        _a2_next_addresses(addr, inp)
+                cur = lane * lane_len + s * seg_len + start
+                for i in range(start, seg_len):
+                    prev = cur + lane_len - 1 if cur % lane_len == 0 else cur - 1
+                    if independent:
+                        if i % 128 == 0:
+                            _a2_next_addresses(addr, inp)
+                        rand = addr[i % 128]
+                    else:
+                        rand = mem[prev][0]
+                    ref_lane = (rand >> 32) % lanes
+                    if p == 0 and s == 0:
+                        ref_lane = lane
+                    ref_idx = _a2_index_alpha(p, s, i, rand, ref_lane == lane,
+                                              seg_len, lane_len)
+                    mem[cur] = _a2_fill_block(mem[prev],
+                                              mem[ref_lane * lane_len + ref_idx],
+                                              mem[cur] if p else None)
+                    cur += 1
+
+    acc = list(mem[lane_len - 1])
+    for lane in range(1, lanes):
+        other = mem[lane * lane_len + lane_len - 1]
+        acc = [a ^ b for a, b in zip(acc, other)]
+    return _a2_h_prime(struct.pack("<128Q", *acc), outlen)
+
+
+def argon2_type_name(kdf_type):
+    """LUKS2 的 kdf.type → argon2() 的 type 参数（argon2i/argon2id/argon2d）"""
+    key = str(kdf_type or "").strip().lower()
+    if key in ("argon2i", "argon2id", "argon2d"):
+        return key[6:]
+    if key in ("i", "id", "d"):
+        return key
+    raise ValueError("未知的 Argon2 类型 %r" % (kdf_type,))
+
+
+def _derive_keyslot_key(kdf, ktype, passphrase, derived_len):
+    """LUKS2 keyslot 的 KDF 派生（pbkdf2 / argon2i / argon2id / argon2d）
+
+    cryptsetup 的字段名：pbkdf2 用 iterations+hash，argon2 用 time+memory+cpus
+    （memory 单位 KiB，就是 Argon2 的 m_cost）。
+    """
+    salt = bytes.fromhex(kdf.get("salt") or "")
+    if not salt:
+        raise ValueError("keyslot 缺少 salt，无法派生")
+    derived_len = int(derived_len)
+    if derived_len <= 0:
+        raise ValueError("keyslot 派生长度非法: %r" % (derived_len,))
+    if ktype == "pbkdf2":
+        return _pbkdf2(passphrase, salt, _int_like(kdf.get("iterations")),
+                       derived_len, kdf.get("hash") or "sha256")
+    return argon2(passphrase, salt,
+                  time_cost=_int_like(kdf.get("time")) or 1,
+                  memory_kib=_int_like(kdf.get("memory")) or 8192,
+                  lanes=_int_like(kdf.get("cpus")) or 1,
+                  outlen=derived_len, type=argon2_type_name(ktype))
+
+
 class KeySlot(object):
     """LUKS1 密钥槽（LUKS2 的 keyslot 也复用这个容器）"""
 
@@ -571,14 +812,11 @@ class Luks(object):
             entry = slots[ksid] or {}
             kdf = entry.get("kdf") or {}
             ktype = str(kdf.get("type") or "").strip().lower()
-            if ktype.startswith("argon2"):
+            if ktype not in ("pbkdf2", "argon2i", "argon2id", "argon2d"):
                 raise NotImplementedError(
-                    "LUKS2 keyslot %s 的 KDF 是 %s：Argon2 需要 BLAKE2b 压缩函数、"
-                    "可调内存的填充与多轮寻址，零第三方依赖下未实现；"
-                    "本模块只解 pbkdf2 类型的 keyslot" % (ksid, kdf.get("type")))
-            if ktype != "pbkdf2":
-                raise NotImplementedError(
-                    "LUKS2 keyslot %s 的 KDF %r 未实现" % (ksid, kdf.get("type")))
+                    "LUKS2 keyslot %s 的 KDF %r 未实现（本模块支持 pbkdf2 与"
+                    " argon2i / argon2id（argon2d 也顺手实现了））"
+                    % (ksid, kdf.get("type")))
 
             area = entry.get("area") or {}
             af = entry.get("af") or {}
@@ -599,8 +837,13 @@ class Luks(object):
             area_size = _int_like(area.get("size"))
             derived_len = _int_like(area.get("key_size")) or _int_like(entry.get("key_size"))
             salt = bytes.fromhex(kdf.get("salt") or "")
-            iters = _int_like(kdf.get("iterations"))
-            if derived_len <= 0 or not salt or iters <= 0:
+            if derived_len <= 0 or not salt:
+                continue
+            if ktype == "pbkdf2":
+                if _int_like(kdf.get("iterations")) <= 0:
+                    continue
+            elif (_int_like(kdf.get("time")) <= 0
+                  or _int_like(kdf.get("memory")) <= 0):
                 continue
 
             try:
@@ -617,8 +860,7 @@ class Luks(object):
             raw = self.sub.read(area_off, af_len)
             if len(raw) < af_len:
                 continue
-            derived = _pbkdf2(secret, salt, iters, derived_len,
-                              kdf.get("hash") or "sha256")
+            derived = _derive_keyslot_key(kdf, ktype, secret, derived_len)
             material = _crypt_units(derived, raw, area_cipher, area_mode, 0, True)
             cand = af_merge(material[:key_bytes * stripes], key_bytes, stripes, af_hash)
             if self._verify_digest_v2(cand, ksid, j):
@@ -997,7 +1239,11 @@ if __name__ == "__main__":
     dig2 = _pbkdf2(MK2, MK_SALT2, ITERS, 64, "sha256")
     area_size = (len(mat2) + 4095) // 4096 * 4096
 
-    def build_v2(kdf_type):
+    def build_v2(kdf_type, kdf_extra=None, area_material=None):
+        kdf = {"type": kdf_type, "hash": "sha256",
+               "iterations": str(ITERS), "salt": KM_SALT2.hex()}
+        if kdf_extra:
+            kdf.update(kdf_extra)
         meta2 = {
             "keyslots": {"0": {
                 "type": "luks2", "key_size": 64,
@@ -1005,8 +1251,7 @@ if __name__ == "__main__":
                 "area": {"type": "raw", "offset": str(AREA_OFF),
                          "size": str(area_size), "encryption": "aes-xts-plain64",
                          "key_size": 64},
-                "kdf": {"type": kdf_type, "hash": "sha256",
-                        "iterations": str(ITERS), "salt": KM_SALT2.hex()},
+                "kdf": kdf,
             }},
             "segments": {"0": {"type": "crypt", "offset": str(PAYLOAD2),
                                "size": "1048576", "encryption": "aes-xts-plain64",
@@ -1024,10 +1269,11 @@ if __name__ == "__main__":
         struct.pack_into(">Q", hdr2, 16, 1)
         hdr2[72:72 + 6] = b"sha256"
         hdr2[168:168 + 36] = b"cafebabe-1111-2222-3333-444455556666"
+        mat = bytes(area_material if area_material is not None else enc_mat2)
         buf = bytearray(PAYLOAD2 + 8 * SECTOR_SIZE)
         buf[0:LUKS2_BINARY_HEADER_SIZE] = hdr2
         buf[LUKS2_BINARY_HEADER_SIZE:LUKS2_BINARY_HEADER_SIZE + len(js2)] = js2
-        buf[AREA_OFF:AREA_OFF + len(enc_mat2)] = enc_mat2
+        buf[AREA_OFF:AREA_OFF + len(mat)] = mat
         return bytes(buf)
 
     v2img = build_v2("pbkdf2")
@@ -1044,17 +1290,66 @@ if __name__ == "__main__":
     assert Luks(MemSub(v2img)).unlock("nope") is None
     print("  pbkdf2 keyslot → slot=0，master key 与数据扇区均正确")
 
-    print("\n=== 9) Argon2 路径 ===")
-    lk4 = Luks(MemSub(build_v2("argon2id")))
-    try:
-        lk4.unlock(PASS2)
-    except NotImplementedError as exc:
-        assert "argon2" in str(exc).lower() or "Argon2" in str(exc)
-        print("  argon2id → NotImplementedError:", str(exc)[:60], "…")
-    else:
-        raise AssertionError("Argon2 keyslot 应抛 NotImplementedError")
+    print("\n=== 9) Argon2（RFC 9106 官方向量）===")
+    # RFC 9106 §5：password=01*32, salt=02*16, secret=03*8, AD=04*12,
+    #               m=32KiB, t=3, p=4, taglen=32
+    a2_pwd = b"\x01" * 32
+    a2_salt = b"\x02" * 16
+    a2_sec = b"\x03" * 8
+    a2_ad = b"\x04" * 12
+    for a2_type, want in (
+            ("d", "512b391b6f1162975371d30919734294f868e3be3984f3c1a13a4db9fabe4acb"),
+            ("i", "c814d9d1dc7f37aa13f0d77f2494bda1c8de6b016dd388d29952a4c4672b6ce8"),
+            ("id", "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659")):
+        got = argon2(a2_pwd, a2_salt, time_cost=3, memory_kib=32, lanes=4,
+                     outlen=32, type=a2_type, secret=a2_sec, associated=a2_ad)
+        assert got.hex() == want, "Argon2%s 与 RFC 9106 不一致: %s" % (a2_type, got.hex())
+        print("  Argon2%s  RFC 9106 向量一致  %s…" % (a2_type, got.hex()[:16]))
+    # phc-winner-argon2 参考实现（无 secret / AD，和 LUKS2 的实际用法一致）
+    for a2_type, rounds, m_kib, lanes, want in (
+            ("i", 2, 256, 1, "89e9029f4637b295beb027056a7336c414fadd43f6b208645281cb214a56452f"),
+            ("i", 2, 256, 2, "4ff5ce2769a1d7f4c8a491df09d41a9fbe90e5eb02155a13e4c01e20cd4eab61"),
+            ("id", 2, 256, 1, "9dfeb910e80bad0311fee20f9c0e2b12c17987b4cac90c2ef54d5b3021c68bfe"),
+            ("id", 2, 256, 2, "6d093c501fd5999645e0ea3bf620d7b8be7fd2db59c20d9fff9539da2bf57037")):
+        got = argon2("password", b"somesalt", time_cost=rounds, memory_kib=m_kib,
+                     lanes=lanes, outlen=32, type=a2_type)
+        assert got.hex() == want, "Argon2%s t=%d m=%d p=%d 不一致: %s" % (
+            a2_type, rounds, m_kib, lanes, got.hex())
+    print("  phc-winner-argon2 四条（m=256KiB，p=1/2，无 secret/AD）一致")
+    big = argon2("password", b"somesalt", time_cost=2, memory_kib=1 << 16,
+                 lanes=1, outlen=32, type="i")
+    assert big.hex() == ("c1628832147d9720c5bd1cfd61367078729f6dfb6f8fea9ff98158e0d7816ed0"), \
+        "Argon2i m=64MiB 不一致: %s" % big.hex()
+    print("  Argon2i m=64MiB（cryptsetup 常用档位之一）向量一致  %s…" % big.hex()[:16])
+    assert argon2_type_name("argon2id") == "id" and argon2_type_name("argon2i") == "i"
 
-    print("\n=== 10) 不支持的 cipher / mode ===")
+    print("\n=== 10) LUKS2 argon2i / argon2id keyslot 解锁 ===")
+    ARG_TIME, ARG_MEM, ARG_CPUS = 3, 64, 1
+    for ktype in ("argon2id", "argon2i"):
+        derived_a = argon2(PASS2, KM_SALT2, time_cost=ARG_TIME, memory_kib=ARG_MEM,
+                           lanes=ARG_CPUS, outlen=64, type=argon2_type_name(ktype))
+        mat_a = _crypt_units(derived_a, mat2, "aes", "xts-plain64", 0, False)
+        img_a = build_v2(ktype, {"time": str(ARG_TIME), "memory": str(ARG_MEM),
+                                 "cpus": str(ARG_CPUS)}, mat_a)
+        lk_a = Luks(MemSub(img_a))
+        got_a = lk_a.unlock(PASS2)
+        assert got_a is not None, "%s keyslot 解不开" % ktype
+        assert got_a["master_key"] == MK2.hex(), "%s 解出的 master key 不对" % ktype
+        assert got_a["kdf"] == ktype and got_a["slot"] == 0
+        assert lk_a.decrypt_sector(0, ct2) == plain2, "%s 解锁后数据扇区不对" % ktype
+        assert Luks(MemSub(img_a)).unlock("nope") is None, "%s 错口令应返回 None" % ktype
+        assert lk_a.info()["pbkdf"] == ktype
+        assert "argon2" in lk_a.strength_note()
+        print("  %s keyslot（t=%d m=%dKiB p=%d）→ master key 与数据扇区均正确"
+              % (ktype, ARG_TIME, ARG_MEM, ARG_CPUS))
+    try:
+        argon2_type_name("scrypt")
+    except ValueError:
+        print("  未知 KDF 类型 kite 校验：argon2_type_name('scrypt') 抛 ValueError")
+    else:
+        raise AssertionError("未知 KDF 类型应抛 ValueError")
+
+    print("\n=== 11) 不支持的 cipher / mode ===")
     sub_serpent = bytearray(image1)
     sub_serpent[8:11] = b"ser"                  # 长度不变，把 cipher 改成 serpent
     try:
@@ -1070,4 +1365,5 @@ if __name__ == "__main__":
     else:
         raise AssertionError("lrw-benbi 应抛 NotImplementedError")
 
-    print("\n全部自检通过：8 项原有头解析断言 + 解锁/扇区/AF/XTS/LUKS2/异常路径")
+    print("\n全部自检通过：8 项原有头解析断言 + 解锁/扇区/AF/XTS/LUKS2/"
+          "Argon2 官方向量/argon2i·argon2id keyslot/异常路径")

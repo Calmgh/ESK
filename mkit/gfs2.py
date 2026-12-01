@@ -6,18 +6,82 @@
 
 覆盖层级（CAPS 里如实标注）：
   L1 超级块（主份 + 末尾镜像回退）
-  L2 资源组头 rgrp（含 rg_skip 链 / 顺序扫描定位，位图读取）
+  L2 资源组头 rgrp（rindex 文件优先，rg_skip 链 / 顺序扫描回退，位图读取）
   L3 dinode（232 B，逐字段核对 gfs2_ondisk.h）
   L4 目录（stuffed 线性目录 + exhash 哈希树，含叶子溢出链）
   L5 读文件（height==0 内联 extent，height>0 元树）
+  L6 符号链接（stuffed 内联目标 / 元树目标）+ rindex 与哈希表块链枚举
 
 字段偏移核对来源：include/uapi/linux/gfs2_ondisk.h（torvalds/linux，
 拉取日期 2026-11）。全部为 __attribute__((packed)) 大端结构，偏移逐条手算，
-关键处（dinode=232、leaf=104、dirent=40、meta_header=24、sb=272）均与
-sizeof 注释一致。
+关键处（dinode=232、leaf=104、dirent=40、meta_header=24、sb=272、
+rindex=96）均与 sizeof 注释一致。行为对照 fs/gfs2/{dir,inode,rgrp,
+ops_fstype}.c 与 fs/gfs2/inode.h 的同版本源码。
 
-未做（原因见 CAPS 注释）：rindex 遍历、扩展属性(eattr)、日志(journal) 重放、
-符号链接目标读取。
+------------------------------------------------------------------
+关于「rindex」的两个不同东西 —— 必须先分清（否则会把不存在的东西写成已支持）
+------------------------------------------------------------------
+本模块里 rindex 相关 API 对应两件事，二者互不相干：
+
+A) **资源组索引文件**（真正的 rindex）：master 目录下名为 ``rindex`` 的普通
+   文件，内容是 ``struct gfs2_rindex`` 的**扁平数组**，无 meta header，
+   每条 96 B，条目从文件偏移 0 起连续排列。内核用
+   ``read_rindex_entry()`` 以 ``sdp->sd_rgrps * sizeof(struct gfs2_rindex)``
+   为偏移顺序读，``gfs2_ri_total()`` 同法累加 ``ri_data``。这是资源组元数据的
+   权威来源 —— ``rg_skip`` 只是"到下一个 rgrp 的距离"的冗余快捷值。
+   本模块用 ``Gfs2.rindex()`` 解析它，``rgrps()`` 优先采用。
+
+B) **目录 EXHASH 哈希表块链**：``di_flags & GFS2_DIF_EXHASH`` 的目录，
+   其"文件内容"就是一张 ``__be64[1 << di_depth]`` 的叶子指针表。
+   ``Gfs2.rindex_scan(ino)`` / ``Gfs2.exhash_scan(ino)`` 枚举这张表占用的
+   物理块。
+
+**重要更正（与任务描述相反，以源码为准）**：GFS2 **没有**"用
+``GFS2_METATYPE_RIN`` 资源组索引项扩展哈希表深度"的机制。
+``gfs2_ondisk.h`` 里 ``GFS2_METATYPE_RIN`` 这个符号**并不存在**；metatype 13
+在 gfs2-utils 的旧头文件里被称为 ``GFS2_METATYPE_RI``（RIN 是 gfs1 的拼写），
+且 ``fs/gfs2/`` 全树**没有任何一处**引用它（既不读也不写）。哈希表扩展走的是
+完全不同的路径：
+
+  * 表本身是**平坦**的 ``1 << di_depth`` 个 ``__be64``，可跨多个 JD 数据块
+    （``gfs2_dir_read_data`` 按 ``sd_jbsize`` 步进分块读），但**不存在**
+    "表外再接一层 rindex 项"的结构。
+  * 扩容时 ``dir_double_exhash()`` 把 ``di_depth`` 加一并把表**整表重写**成
+    每项复制两遍（新表长度翻倍），``i_size`` 同步等于 ``8 << di_depth``
+    （``gfs2_dir_get_hash_table()`` 里 ``hsize != i_size`` 即判 consist）。
+  * 到 ``GFS2_DIR_MAX_DEPTH = 17`` 后不再扩表，改为把叶子用 ``lf_next``
+    串成链（``dir_new_leaf()``），链长记在 ``lf_dist``。
+
+所以：把"读了 ``di_flags`` 的 EXHASH 位"说成"支持 rindex"是错的；
+把"哈希表跨块"说成"需要 RIN 索引项"同样是错的。本模块把 A 与 B 都**真正实现**，
+并在 ``CAPS["dir_rindex_extend"] = False`` 里显式标注那个不存在的机制。
+
+------------------------------------------------------------------
+L4 EXHASH 目录遍历的覆盖缺陷（本次修正，含实测数字）
+------------------------------------------------------------------
+修正前 ``_bmap()`` 的元树 radix 下降算错了下标：
+``idx = lblock // inptrs ** (level - 1)`` 在降到最低层时**没有取模**，
+于是 ``idx`` 直接等于 ``lblock``，一旦 ``lblock >= inptrs`` 就越界返回 0（空洞）。
+后果是哈希表**只有前 ``inptrs`` 个逻辑块能被读到**，其后的桶指针被当成 0 跳过，
+``listdir`` 静默漏条目（不报错、不告警）。
+
+正确算法对照 ``fs/gfs2/bmap.c::find_metapath()``：自底向上
+``mp_list[i-1] = lblock % inptrs``、最后 ``mp_list[0] = 剩余 % diptrs``，
+即顶层用 ``diptrs``、其余层用 ``inptrs``，每层都要取模。
+
+实测（bsize=512、depth=12、height=2、表 32768 B / 68 个 JD 块、4096 个桶，
+每桶一个叶子一个条目）：
+
+  修正前 ``listdir``  = 3721 / 4096 条目（漏 375 条 = 9.16%，缺失区间
+                        e3721..e4095）；``_bmap`` 错映射 7/68 个逻辑块，
+                        首个错块 lblock=61（= inptrs）
+  修正后 ``listdir``  = 4096 / 4096 条目（漏 0 条）；``_bmap`` 错映射 0/68
+
+注意漏读的**不是** rindex 覆盖的部分 —— 那部分本来就不存在；漏的是同一张
+平坦哈希表的后段。修正后 ``walk()`` / ``lookup_path()`` / ``find()`` 一并受益。
+
+未做（原因见 CAPS 注释）：扩展属性(eattr)、日志(journal) 重放、
+符号链接目标的多段跨越校验（> 1 个数据块的畸形目标仅按 di_size 读满）。
 """
 import datetime
 import re
@@ -30,7 +94,7 @@ GFS2_BASIC_BLOCK = 512
 GFS2_SB_ADDR = 128                       # 以 512 B 基本块计
 SB_OFFSET = GFS2_SB_ADDR * GFS2_BASIC_BLOCK   # 0x10000 = 64 KiB
 
-# mh_type
+# mh_type（逐条核对 gfs2_ondisk.h 的 GFS2_METATYPE_*）
 MT_NONE = 0
 MT_SB = 1
 MT_RG = 2
@@ -44,13 +108,18 @@ MT_LD = 9
 MT_EA = 10
 MT_ED = 11
 MT_LB = 12
+# 13：gfs2-utils 旧头文件里叫 GFS2_METATYPE_RI（gfs1 拼作 RIN）。内核 uapi
+# 头文件**没有**这个符号，fs/gfs2/ 也不引用它。此处仅为诊断时能把该值显示成
+# 名字，切勿据此推断"哈希表扩展靠 RIN 项"——见模块 docstring 的更正说明。
+MT_RI = 13
 MT_QC = 14
 
 MT_NAME = {
     MT_NONE: "none", MT_SB: "superblock", MT_RG: "rgrp", MT_RB: "rg bitmap",
     MT_DI: "dinode", MT_IN: "indirect", MT_LF: "leaf", MT_JD: "jdata",
     MT_LH: "log header", MT_LD: "log desc", MT_EA: "eattr", MT_ED: "eattr data",
-    MT_LB: "log block", MT_QC: "quota change",
+    MT_LB: "log block", MT_RI: "reserved 13 (gfs2-utils: GFS2_METATYPE_RI)",
+    MT_QC: "quota change",
 }
 
 # mh_format
@@ -76,6 +145,11 @@ DINODE_SIZE = 232
 DIRENT_HDR_SIZE = 40
 LEAF_HDR_SIZE = 104
 EXTENT_SIZE = 16
+# struct gfs2_rindex：8 + 4 + 4(pad) + 8 + 4 + 4 + 64 = 96
+RINDEX_SIZE = 96
+# GFS2_DIR_MAX_DEPTH / GFS2_MAX_META_HEIGHT（gfs2_ondisk.h）
+DIR_MAX_DEPTH = 17
+MAX_META_HEIGHT = 10
 
 # dinode 标志
 DIF_JDATA = 0x00000001
@@ -117,16 +191,26 @@ DIRENT_MAX_NAME = 255
 # 实现了什么 / 没实现什么 —— 自检与调用方都应以此为准
 CAPS = {
     "superblock": True,          # 含末尾镜像回退
-    "rgrp": True,                # 头字段 + 位图读取；rindex 遍历未实现
-    "rgrp_rindex": False,        # sb_master_dir/rindex 链未解析，靠扫描定位
+    "rgrp": True,                # 头字段 + 位图读取；优先走 rindex 文件
+    "rgrp_rindex": True,         # master/rindex 扁平数组解析（权威资源组表）
     "inode": True,
     "dir_linear": True,          # stuffed / 无 EXHASH
     "dir_exhash": True,          # 哈希表（stuffed 或 JD 块）+ 叶子溢出链
+    # 哈希表跨多块时的元树定位：修正前算错下标导致只读到前 inptrs 个逻辑块，
+    # 修正后按 bmap.c 的 find_metapath 逐层取模。见模块 docstring 的实测数字。
+    "dir_exhash_multiblock": True,
+    "dir_hashblocks": True,      # exhash_scan / rindex_scan：枚举哈希表物理块
+    # GFS2 里**不存在**「用 METATYPE_RIN 资源组索引项扩展哈希表深度」的机制，
+    # 因此该能力恒为 False（不是"待做"，是"无此结构"）。哈希表扩容走
+    # dir_double_exhash()（整表翻倍重写）+ dir_new_leaf()（lf_next 链）。
+    "dir_rindex_extend": False,
     "extent_inline": True,       # height == 0
-    "metatree": True,            # height > 0，radix 下降（推断，见函数注释）
+    "metatree": True,            # height > 0，radix 下降（已按 bmap.c 校正）
     "eattr": False,
     "journal": False,
-    "readlink": False,
+    "readlink": True,            # stuffed 内联目标 + 元树目标
+    "readlink_stuffed": True,
+    "readlink_block": True,
 }
 
 
@@ -390,6 +474,8 @@ class Gfs2(object):
             self.size = 0
         self._inodes = {}
         self._rgrps = None
+        self._rindex_cache = None
+        self._exhash_cache = {}
         self.sb_offset = None
         self.sb_source = None
         self.sb = None
@@ -583,15 +669,23 @@ class Gfs2(object):
     def rgrps(self, max_scan=65536):
         """资源组头列表。
 
-        定位策略（rindex 未解析，见 CAPS）：
+        定位策略（按优先级）：
+          0) **rindex 文件**（master/rindex 扁平数组）—— 权威来源。命中即
+             按 ``ri_addr`` 逐条取 rgrp 头，不再扫描。见 ``rindex()``。
           1) 从块 0 起顺序找 mh_type==RG 的块；
           2) 命中后按 rg_skip 跳到下一个组；rg_skip 不可用时用
              rg_data0+rg_data 推定下一组起点；
           3) 跳转失败则继续顺序扫描，累计扫描上限 max_scan 块。
         最后一个 dict 带 "scan_truncated" 标记（若触及上限）。
+        每个 dict 的 "source" 标明来自 "rindex" 还是 "scan"。
         """
         if self._rgrps is not None:
             return [dict(r) for r in self._rgrps]
+
+        from_index = self.rgrps_from_rindex()
+        if from_index:
+            self._rgrps = from_index
+            return [dict(r) for r in from_index]
 
         out = []
         seen = set()
@@ -620,6 +714,7 @@ class Gfs2(object):
                 if end > rg["block"]:
                     span = end - rg["block"]
             rg["rg_blocks"] = span
+            rg["source"] = "scan"
             out.append(rg)
             blk = rg["block"] + (span if span else 1)
         if out:
@@ -781,17 +876,45 @@ class Gfs2(object):
             % (blk, mtype, MT_NAME.get(mtype, "?"), level))
 
     def _dir_entries_exhash(self, di):
-        if di.depth <= 0 or di.depth > 31:
-            raise Gfs2Error("目录 inode 块 %d 的 di_depth=%d 不合法"
-                            % (di.block, di.depth))
+        """遍历 EXHASH 目录的全部桶 -> list[DirEntry]。
+
+        遍历策略对照 ``dir_e_read()``：
+          * 桶数 ``hsize = BIT(di_depth)``，桶 i 指向叶子 ``table[i]``；
+          * 读到叶子后按 ``lf_depth`` 算该叶子覆盖的桶跨度
+            ``len = BIT(di_depth - lf_depth)``，于是
+            ``index = (index & ~(len - 1)) + len`` 跳过重复桶；
+          * 叶子自身再沿 ``lf_next`` 展开溢出链（``gfs2_dir_read_leaf``）。
+        这里额外用 ``seen`` 去重，因为畸形镜像里两个桶可能指向同一叶子。
+
+        哈希表本身经 ``_dir_read`` 读取 —— 表可跨多个 JD 块，其定位依赖
+        ``_bmap``。**修正前 ``_bmap`` 的层下标算错，导致表的后段被当成空洞**，
+        大目录因此静默漏条目（不抛错）。修正后覆盖完整；实测数字见模块
+        docstring。
+        """
+        if di.depth <= 0 or di.depth > DIR_MAX_DEPTH:
+            raise Gfs2Error("目录 inode 块 %d 的 di_depth=%d 不合法（1..%d）"
+                            % (di.block, di.depth, DIR_MAX_DEPTH))
         hsize = 1 << di.depth
         table = self._dir_read(di, 0, hsize * 8)
         out = []
         seen = set()
-        for i in range(hsize):
-            blk = _u64(table, i * 8)
+        idx = 0
+        while idx < hsize:
+            blk = _u64(table, idx * 8)
+            step = 1
             if blk:
+                # 只"偷看" lf_depth 用来算桶跨度；去重交给 _collect_leaf，
+                # 不能在这里先 seen.add(blk)，否则 _collect_leaf 会直接返回。
+                try:
+                    raw = self._read(blk * self.bsize, self.bsize)
+                    if _u32(raw, 0) == GFS2_MAGIC and _u32(raw, 4) == MT_LF:
+                        lf_depth = _u16(raw, 24)
+                        if 0 <= lf_depth <= di.depth:
+                            step = 1 << (di.depth - lf_depth)
+                except Gfs2Error:
+                    step = 1
                 self._collect_leaf(di, blk, di.depth - 1, out, seen)
+            idx += max(step, 1)
         return out
 
     def listdir(self, block=None, skip_dot=False):
@@ -822,20 +945,39 @@ class Gfs2(object):
     def _bmap(self, di, lblock):
         """逻辑块 -> 物理块；0 表示空洞。
 
-        height>0 走元树 radix 下降：dinode 指针表在 +232（diptrs 个），
-        中间块指针表在 +24（inptrs 个）。此路径为推断（未在真实镜像验证）。
+        逐层下降算法对照 ``fs/gfs2/bmap.c::find_metapath()``：从最底层开始
+        ``mp_list[i-1] = lblock % inptrs``，最后 ``mp_list[0] = lblock % diptrs``。
+        也就是说**顶层（dinode 的指针表）用 diptrs，其余各层用 inptrs，且每一层
+        都必须取模**。
+
+        修正前这里写成 ``idx = lblock // inptrs ** (level - 1)`` 且没有取模：
+        降到最底层（level==1）时 ``idx`` 直接等于 ``lblock``，只要
+        ``lblock >= inptrs`` 就 ``idx >= cnt`` 返回 0（当空洞），于是只有前
+        ``inptrs`` 个逻辑块能被读到。EXHASH 目录的哈希表正是按逻辑块读的，
+        因此大目录会静默漏条目 —— 见模块 docstring 的实测数字。
         """
         height = di.height
+        if height <= 0:
+            return di.block
+        if height > MAX_META_HEIGHT:
+            raise Gfs2Error("块 %d 的 di_height=%d 超过上限 %d"
+                            % (di.block, height, MAX_META_HEIGHT))
+        # 逐层算下标（自底向上），mp_list[0] 为顶层
+        idxs = []
+        rem = lblock
+        for _level in range(1, height):
+            idxs.append(rem % self.inptrs)
+            rem //= self.inptrs
+        idxs.append(rem % self.diptrs)
+        idxs.reverse()
+
         cur = di.block
         for level in range(height, 0, -1):
-            cnt = self.diptrs if level == height else self.inptrs
             base = DINODE_SIZE if level == height else META_HDR_SIZE
             raw = self._read(cur * self.bsize, self.bsize)
             if _u32(raw, 0) != GFS2_MAGIC:
                 raise Gfs2Error("元树块 %d 缺 magic" % cur)
-            idx = lblock // (self.inptrs ** (level - 1))
-            if idx >= cnt:
-                return 0
+            idx = idxs[height - level]
             cur = _u64(raw, base + idx * 8)
             if cur == 0:
                 return 0
@@ -901,10 +1043,295 @@ class Gfs2(object):
         start_in = offset % self.bsize
         return bytes(out[start_in:start_in + want])
 
-    def readlink(self, *args, **kwargs):
-        raise NotImplementedError(
-            "readlink 未实现（CAPS['readlink']=False）："
-            "符号链接目标读取留待第 6 层，未在本文件提供")
+    # ---------------- L6 符号链接 ----------------
+
+    def symlink_kind(self, inode):
+        """符号链接目标的存放方式判定 -> ('stuffed'|'block', 说明)。
+
+        判定依据（对照 ``fs/gfs2/inode.h::gfs2_is_stuffed`` 与
+        ``fs/gfs2/inode.c::gfs2_get_link`` / ``gfs2_symlink``）：
+
+          内核里 ``gfs2_is_stuffed(ip) == !ip->i_height``，**只看 di_height**。
+          但本模块作为取证只读解析器，还必须容忍畸形/伪造镜像，所以再叠加
+          ``di_size <= bsize - 232``（``gfs2_max_stuffed_size``）与
+          ``!GFS2_DIF_JDATA`` 两条校验；任一不满足就退回元树路径。
+
+        真实 GFS2 上 symlink 一定是 stuffed：``gfs2_symlink()`` 直接拒绝
+        ``size >= gfs2_max_stuffed_size()`` 的目标，且 ``init_dinode()`` 用
+        ``memcpy(dibh->b_data + sizeof(struct gfs2_dinode), symname, size)``
+        把目标串内联写入 dinode 块。所以 'block' 分支是防御性代码，
+        正常镜像不会走到。
+        """
+        di = self._as_inode(inode)
+        if not di.is_symlink:
+            raise Gfs2Error("块 %d 不是符号链接（mode=0o%o %s）"
+                            % (di.block, di.mode, di.type_name))
+        cap = self.bsize - DINODE_SIZE
+        if di.size > cap:
+            # 目标超过一个 fs 块：即使 height==0 也读不全（dinode 块装不下），
+            # 按元树处理更安全。
+            return "block", ("di_size=%d > 单块容量 %d，目标跨块"
+                             % (di.size, cap))
+        if di.height == 0 and not di.jdata:
+            return "stuffed", ("di_height==0 且 di_size=%d <= %d，目标内联在 "
+                               "dinode 块 +%d" % (di.size, cap, DINODE_SIZE))
+        return "block", ("di_height=%d di_size=%d（stuffed 容量 %d），目标走"
+                         "数据块/元树" % (di.height, di.size, cap))
+
+    def readlink(self, inode):
+        """读符号链接目标，返回 str。
+
+        inode 可为块号 / Dinode / 路径字符串（与 read_file 一致）。
+        按 ``di_size`` 截取，与 ``gfs2_get_link()`` 的
+        ``memcpy(buf, dibh->b_data + sizeof(struct gfs2_dinode), size)`` 等价。
+        """
+        di = self._as_inode(inode)
+        kind, _why = self.symlink_kind(di)
+        if di.size == 0:
+            # 内核此处直接判 consist（EIO），这里退化为空串更利于取证
+            return ""
+        if kind == "stuffed":
+            raw = self._read(di.block * self.bsize, self.bsize)
+            seg = raw[DINODE_SIZE:DINODE_SIZE + di.size]
+            if len(seg) < di.size:
+                raise TruncatedError(
+                    "符号链接 inode 块 %d 内联目标不足（要 %d 字节，得 %d）"
+                    % (di.block, di.size, len(seg)))
+        else:
+            seg = self.read_file(di, size=di.size)
+        return seg.decode("utf-8", "replace")
+
+    # ---------------- 哈希表块链 / rindex 枚举 ----------------
+
+    def exhash_scan(self, inode):
+        """枚举 EXHASH 目录哈希表占用的物理块 -> dict。
+
+        哈希表是**平坦**的 ``__be64[1 << di_depth]``，共
+        ``(8 << di_depth)`` 字节，可跨多个 JD 数据块（``gfs2_dir_read_data``
+        按 ``sd_jbsize`` 步进）。本函数返回：
+
+          blocks   物理块号列表（逻辑顺序）
+          lblocks  对应的逻辑块号
+          bytes    表字节数 = 8 << di_depth
+          nblocks  表占用的块数
+          stuffed  表是否内联在 dinode 块内（di_height == 0）
+          buckets  桶数 = 1 << di_depth
+          leaves   桶指向的叶子块号（去重前，按桶序）
+          depth / di_size / size_ok
+
+        ``size_ok`` 对照 ``gfs2_dir_get_hash_table()``：
+        ``hsize*8 != i_size`` 时内核判 consist，这里如实标出而不抛错。
+        """
+        di = self._as_inode(inode)
+        if not di.exhash:
+            raise Gfs2Error("块 %d 无 GFS2_DIF_EXHASH（di_flags=0x%08X），"
+                            "不是 EXHASH 目录" % (di.block, di.flags))
+        if di.depth <= 0 or di.depth > DIR_MAX_DEPTH:
+            raise Gfs2Error("目录 inode 块 %d 的 di_depth=%d 不合法（1..%d）"
+                            % (di.block, di.depth, DIR_MAX_DEPTH))
+        buckets = 1 << di.depth
+        nbytes = buckets * 8
+        stuffed = (di.height == 0)
+        if stuffed:
+            lblocks = [0]
+            nblocks = 1
+        else:
+            nblocks = (nbytes + self.jbsize - 1) // self.jbsize
+            lblocks = list(range(nblocks))
+        blocks = []
+        holes = []
+        for lb in lblocks:
+            if stuffed:
+                pb = di.block
+            else:
+                pb = self._bmap(di, lb)
+            if pb:
+                blocks.append(pb)
+            else:
+                holes.append(lb)
+        table = self._dir_read(di, 0, nbytes)
+        leaves = []
+        seen = set()
+        for i in range(buckets):
+            blk = _u64(table, i * 8)
+            if blk and blk not in seen:
+                seen.add(blk)
+                leaves.append(blk)
+        return {
+            "inode": di.block, "depth": di.depth, "buckets": buckets,
+            "bytes": nbytes, "nblocks": nblocks, "stuffed": stuffed,
+            "blocks": blocks, "lblocks": lblocks, "holes": holes,
+            "di_size": di.size, "size_ok": (nbytes == di.size),
+            "leaves": leaves, "leaf_count": len(leaves),
+        }
+
+    def rindex_scan(self, ino):
+        """枚举目录哈希表链上的所有块地址 -> list[int]。
+
+        ino 可为块号 / Dinode / 路径。
+
+        **命名说明（防止把两件事混为一谈）**：GFS2 的 EXHASH 哈希表**没有**
+        "rindex 链"这种结构 —— 表是平坦的 ``__be64[1 << di_depth]``，扩容靠
+        ``dir_double_exhash()`` 整表翻倍重写，到 ``GFS2_DIR_MAX_DEPTH=17``
+        后改用叶子 ``lf_next`` 链。本函数返回的是**哈希表自身跨块时占用的
+        物理块序列**（di_height>0 时经元树定位），也就是"要读全整张表需要
+        访问哪些块"。名字沿用调用方习惯，语义以本 docstring 为准。
+
+        想拿叶子块用 ``exhash_scan()['leaves']``；想拿资源组索引条目用
+        ``rindex()``。
+        """
+        info = self.exhash_scan(ino)
+        return list(info["blocks"])
+
+    def leaf_chain(self, inode):
+        """沿 ``lf_next`` 展开某个叶子所在整条溢出链 -> list[int]。
+
+        对照 ``dir_new_leaf()``：表扩到最大深度后新叶子用 ``lf_next`` 串链，
+        ``lf_dist`` 记链上位置（1=直接挂表，2=一层间接…）。带环检测。
+        """
+        di = self._as_inode(inode)
+        info = self.exhash_scan(di)
+        if not info["leaves"]:
+            return []
+        start = info["leaves"][0]
+        out = []
+        seen = set()
+        cur = start
+        while cur and cur not in seen:
+            if self.nblocks and cur >= self.nblocks:
+                raise Gfs2Error("叶子链块 %d 越界（%d 块）" % (cur, self.nblocks))
+            seen.add(cur)
+            out.append(cur)
+            raw = self._read(cur * self.bsize, self.bsize)
+            if _u32(raw, 0) != GFS2_MAGIC:
+                raise Gfs2Error("叶子块 %d 缺 magic" % cur)
+            if _u32(raw, 4) != MT_LF:
+                raise Gfs2Error("叶子块 %d 的 mh_type=%d（%s），不是 leaf"
+                                % (cur, _u32(raw, 4),
+                                   MT_NAME.get(_u32(raw, 4), "?")))
+            cur = _u64(raw, 32)      # lf_next
+        return out
+
+    # ---------------- 资源组索引文件（真 rindex）----------------
+
+    def _rindex_inode(self):
+        """定位 master 目录下的 ``rindex`` 文件 -> Dinode 或 None。
+
+        对照 ``init_inodes()``：``gfs2_lookup_meta(master, "rindex")``。
+        master 目录号来自 sb_master_dir.no_addr；为 0 时视为没有 master 目录。
+        """
+        if not self.master_block:
+            return None
+        try:
+            master = self.inode(self.master_block)
+        except Gfs2Error:
+            return None
+        if not master.is_dir:
+            return None
+        try:
+            ents = self.listdir(master)
+        except Gfs2Error:
+            return None
+        for e in ents:
+            if e.name == "rindex" and e.addr:
+                try:
+                    return self.inode(e.addr)
+                except Gfs2Error:
+                    return None
+        return None
+
+    def rindex(self):
+        """解析资源组索引文件 -> dict。
+
+        布局依据（``gfs2_ondisk.h::struct gfs2_rindex``，sizeof 96）：
+          0  ri_addr     __be64  资源组头块地址
+          8  ri_length   __be32  资源组头长度（以 fs 块计）
+         12  __pad       __u32   保留
+         16 ri_data0    __be64  首个数据块地址
+         24 ri_data     __be32  资源组内数据块数
+         28 ri_bitbytes __be32  位图字节数
+         32 ri_reserved __u8[64]
+
+        文件是这些结构的**扁平数组**，从偏移 0 起，无 meta header；
+        内核 ``read_rindex_entry()`` 用 ``sd_rgrps * 96`` 顺序读。
+
+        返回 {"found", "inode", "size", "count", "entries", "reason"}。
+        ``entries[i]["index"]`` 即内核语义里的 rgrp 序号。
+        """
+        if getattr(self, "_rindex_cache", None) is not None:
+            return dict(self._rindex_cache)
+        out = {"found": False, "inode": None, "size": 0, "count": 0,
+               "entries": [], "reason": None}
+        di = self._rindex_inode()
+        if di is None:
+            out["reason"] = ("master 目录（块 %s）下无 rindex 条目，"
+                             "回退到 rg_skip/顺序扫描定位资源组"
+                             % (self.master_block or "无"))
+            self._rindex_cache = out
+            return dict(out)
+        if not di.is_file:
+            out["reason"] = ("rindex 块 %d 的类型是 %s，不是普通文件"
+                             % (di.block, di.type_name))
+            self._rindex_cache = out
+            return dict(out)
+        out["found"] = True
+        out["inode"] = di.block
+        out["size"] = di.size
+        count = di.size // RINDEX_SIZE
+        raw = self.read_file(di, size=count * RINDEX_SIZE)
+        entries = []
+        for i in range(count):
+            base = i * RINDEX_SIZE
+            entries.append({
+                "index": i,
+                "ri_addr": _u64(raw, base),
+                "ri_length": _u32(raw, base + 8),
+                "ri_data0": _u64(raw, base + 16),
+                "ri_data": _u32(raw, base + 24),
+                "ri_bitbytes": _u32(raw, base + 28),
+            })
+        out["count"] = count
+        out["entries"] = entries
+        if di.size % RINDEX_SIZE:
+            out["reason"] = ("di_size=%d 不是 %d 的整数倍，尾部 %d 字节被忽略"
+                             % (di.size, RINDEX_SIZE, di.size % RINDEX_SIZE))
+        self._rindex_cache = out
+        return dict(out)
+
+    def rgrps_from_rindex(self):
+        """用 rindex 文件构造资源组表（权威来源）-> list[dict]。
+
+        只有当**至少一个** rgrp 头能被 ``_parse_rgrp`` 认出来时才采用 rindex；
+        否则返回空表，让 ``rgrps()`` 退回 rg_skip/顺序扫描 —— 避免 rindex 被
+        伪造/损坏时反而把整个资源组表带偏。
+        """
+        info = self.rindex()
+        if not info["found"] or not info["count"]:
+            return []
+        out = []
+        any_header = False
+        for e in info["entries"]:
+            rg = self._rgrp_at(e["ri_addr"])
+            item = dict(e)
+            if rg is not None:
+                item.update({k: v for k, v in rg.items()
+                             if k not in ("block", "rg_blocks")})
+                item["header_ok"] = True
+                any_header = True
+            else:
+                item["header_ok"] = False
+            span = 0
+            if e["ri_data0"] and e["ri_data"]:
+                end = e["ri_data0"] + e["ri_data"]
+                if end > e["ri_addr"]:
+                    span = end - e["ri_addr"]
+            item["block"] = e["ri_addr"]
+            item["rg_blocks"] = span
+            item["source"] = "rindex"
+            out.append(item)
+        if not any_header:
+            return []
+        return out
 
     # ---------------- 遍历 ----------------
 
@@ -966,6 +1393,24 @@ class Gfs2(object):
         for path, di in self.walk():
             if rx.search(path):
                 out.append((path, di))
+        return out
+
+    def readlink_path(self, path):
+        """按路径读符号链接目标（readlink 的便捷包装）。"""
+        return self.readlink(self.lookup_path(path))
+
+    def symlinks(self, block=None):
+        """遍历整棵树，返回全部符号链接 -> list[(路径, 目标, 判定)]。"""
+        out = []
+        for path, di in self.walk(block):
+            if not di.is_symlink:
+                continue
+            kind, _why = self.symlink_kind(di)
+            try:
+                target = self.readlink(di)
+            except Gfs2Error as exc:
+                target = "<读取失败：%s>" % exc
+            out.append((path, target, kind))
         return out
 
 
@@ -1065,10 +1510,31 @@ class _MemSub(object):
 
 
 BSZ = 4096
-DEV = 0x40000
+DEV = 0x100000                 # 1 MiB = 256 块；末尾 64 KiB 留给备份超级块
 HELLO = b"Hello, GFS2!\n"
 CN_TEXT = "你好，GFS2 世界\n".encode("utf-8")
 DEEP_TEXT = "哈希叶子里的文件\n".encode("utf-8")
+# 符号链接目标：stuffed 内联（真实 GFS2 只有这一种）
+LINK_TARGET = b"/hello.txt"
+LINK_TARGET_CN = "../中文.txt"
+# 畸形镜像里才可能出现的「块式」symlink 目标（超过 stuffed 容量）
+LINK_LONG = b"/" + b"L" * 300
+
+# rindex 文件 / 第二个资源组 / 跨块 EXHASH 目录的固定布局
+# 注意：备份超级块位于 DEV - SB_OFFSET = 块 240，以下布局必须全部 < 240
+RINDEX_BLK = 30                # rindex 文件的 dinode
+RINDEX_DATA = 35               # rindex 文件的数据块（扁平 gfs2_rindex 数组）
+RG2_BLK = 40
+BIGDIR_BLK = 64
+BIGDIR_IND_A = 65
+BIGDIR_IND_B = 66
+BIGDIR_DATA0 = 70              # 9 个 JD 数据块：70..78
+BIGDIR_LEAF0 = 100             # 16 个叶子：100..115
+BIGDIR_DEPTH = 9               # 512 桶 = 4096 B 表 > jbsize(4072) -> 跨 2 块
+BIGDIR_NLEAF = 16              # 桶 i -> 叶子 BIGDIR_LEAF0 + (i % 16)
+SYM_STUFFED_BLK = 31
+SYM_BLOCK_BLK = 32
+SYM_BLOCK_DATA = 33
 
 
 def _build_image():
@@ -1102,10 +1568,15 @@ def _build_image():
         (b"hello.txt", 1, 19, DT_REG),
         ("中文.txt".encode("utf-8"), 2, 23, DT_REG),
         (b"docs", 3, 21, DT_DIR),
+        (b"link_stuffed", 7, SYM_STUFFED_BLK, DT_LNK),
+        (b"link_block", 8, SYM_BLOCK_BLK, DT_LNK),
+        (b"link_cn", 9, 34, DT_LNK),
+        (b"bigdir", 10, BIGDIR_BLK, DT_DIR),
+        (b"rindex", 11, RINDEX_BLK, DT_REG),
     ]
     body = b"".join(_dirent_bytes(n, f, a, t) for n, f, a, t in names)
-    root = _dinode_bytes(18, 2, S_IFDIR | 0o755, size=len(body), entries=5,
-                         depth=0, flags=DIF_SYSTEM)
+    root = _dinode_bytes(18, 2, S_IFDIR | 0o755, size=len(body),
+                         entries=len(names), depth=0, flags=DIF_SYSTEM)
     put_blk(18, 0, bytes(root) + body)
 
     # 19: hello.txt dinode + 20: 数据块（内联 extent: addr=20 len=1）
@@ -1157,7 +1628,112 @@ def _build_image():
     put_blk(28, 0, d1)
     put_blk(29, 0, d2)
 
+    # 30: rindex 文件 dinode；35: 其数据块（扁平 gfs2_rindex 数组）
+    #     两条：本镜像的 rgrp(17) 与一个虚构的第二组(RG2_BLK)
+    ri = bytearray(RINDEX_SIZE * 2)
+    # 条目 0: ri_addr=17 ri_length=1 ri_data0=25 ri_data=4000 ri_bitbytes=1000
+    struct.pack_into(">QII", ri, 0, 17, 1, 0)
+    struct.pack_into(">QII", ri, 16, 25, 4000, 1000)
+    # 条目 1: ri_addr=RG2_BLK ...
+    struct.pack_into(">QII", ri, RINDEX_SIZE, RG2_BLK, 1, 0)
+    struct.pack_into(">QII", ri, RINDEX_SIZE + 16, 4001, 800, 200)
+    ri_di = _dinode_bytes(RINDEX_BLK, 11, S_IFREG | 0o600, size=len(ri),
+                          extra=16)
+    struct.pack_into(">QI", ri_di, DINODE_SIZE, RINDEX_DATA, 1)
+    put_blk(RINDEX_BLK, 0, bytes(ri_di))
+    put_blk(RINDEX_DATA, 0, bytes(ri))
+
+    # 40: 第二个资源组头（供 rindex 指向）
+    rg2 = bytearray(RGRP_SIZE)
+    rg2[0:META_HDR_SIZE] = _mh(MT_RG, FMT_RG)
+    struct.pack_into(">IIII", rg2, 24, 0, 800, 0, 0)
+    struct.pack_into(">Q", rg2, 40, 0x22)
+    struct.pack_into(">Q", rg2, 48, 4001)
+    struct.pack_into(">III", rg2, 56, 800, 200, 0)
+    put_blk(RG2_BLK, 0, bytes(rg2))
+
+    # 31: stuffed symlink（目标内联在 dinode 块 +232）
+    sym = _dinode_bytes(SYM_STUFFED_BLK, 7, S_IFLNK | 0o777,
+                        size=len(LINK_TARGET))
+    put_blk(SYM_STUFFED_BLK, 0, bytes(sym) + LINK_TARGET)
+
+    # 32: 「块式」symlink —— 真实 GFS2 不会生成，仅验证防御分支
+    sym2 = _dinode_bytes(SYM_BLOCK_BLK, 8, S_IFLNK | 0o777,
+                         size=len(LINK_LONG), height=1, extra=16)
+    struct.pack_into(">QI", sym2, DINODE_SIZE, SYM_BLOCK_DATA, 1)
+    put_blk(SYM_BLOCK_BLK, 0, bytes(sym2))
+    put_blk(SYM_BLOCK_DATA, 0, LINK_LONG)
+
+    # 34: 中文目标 symlink（UTF-8 多字节，验证解码）
+    sym3 = _dinode_bytes(34, 9, S_IFLNK | 0o777,
+                         size=len(LINK_TARGET_CN.encode("utf-8")))
+    put_blk(34, 0, bytes(sym3) + LINK_TARGET_CN.encode("utf-8"))
+
+    # 35: 大目录（EXHASH depth=12，表 32768 B = 9 个 JD 块，跨块）
+    _build_bigdir(img, put_blk)
+
     return bytes(img)
+
+
+def _build_bigdir(img, put_blk):
+    """构造跨多块的 EXHASH 目录（depth=9，表 4096 B > jbsize 4072，跨 2 块）。
+
+    桶 i 指向叶子 ``BIGDIR_LEAF0 + (i % BIGDIR_NLEAF)``。哈希表跨逻辑块，
+    必须靠 ``_bmap`` 正确逐层取模才能读到第 2 块 —— 修正前第 2 块被当空洞。
+
+    注：在 bsize=4096 下 ``inptrs=509``，要真正越过 inptrs 门槛触发旧的
+    越界分支需要 depth>=13（表 64 KiB）。本自检另用 bsize=512 的独立用例
+    （见 [19]）覆盖那个分支，这里覆盖的是「表跨块」这一同类缺陷。
+    """
+    depth = BIGDIR_DEPTH
+    buckets = 1 << depth
+    nbytes = buckets * 8
+    jbsize = BSZ - META_HDR_SIZE
+    nblocks = (nbytes + jbsize - 1) // jbsize
+    nleaf = BIGDIR_NLEAF
+    per_leaf = buckets // nleaf
+
+    put_blk(BIGDIR_BLK, 0,
+            _dinode_bytes(BIGDIR_BLK, 10, S_IFDIR | 0o755, size=nbytes,
+                          height=2, depth=depth, entries=buckets,
+                          flags=DIF_EXHASH))
+    put_blk(BIGDIR_BLK, DINODE_SIZE,
+            struct.pack(">QQ", BIGDIR_IND_A, BIGDIR_IND_B))
+    put_blk(BIGDIR_IND_A, 0, _mh(MT_IN, FMT_IN))
+    put_blk(BIGDIR_IND_B, 0, _mh(MT_IN, FMT_IN))
+    for i in range(nblocks):
+        put_blk(BIGDIR_DATA0 + i, 0, _mh(MT_JD, FMT_JD))
+
+    inptrs = (BSZ - META_HDR_SIZE) // 8
+    ptrs_a = [BIGDIR_DATA0 + i for i in range(min(inptrs, nblocks))]
+    rest = [BIGDIR_DATA0 + i for i in range(inptrs, nblocks)]
+    put_blk(BIGDIR_IND_A, META_HDR_SIZE,
+            b"".join(struct.pack(">Q", p) for p in ptrs_a))
+    put_blk(BIGDIR_IND_B, META_HDR_SIZE,
+            b"".join(struct.pack(">Q", p) for p in rest))
+
+    for i in range(buckets):
+        off = i * 8
+        lb = off // jbsize
+        within = off % jbsize
+        put_blk(BIGDIR_DATA0 + lb, META_HDR_SIZE + within,
+                struct.pack(">Q", BIGDIR_LEAF0 + (i % nleaf)))
+
+    for k in range(nleaf):
+        lf = bytearray(BSZ)
+        lf[0:META_HDR_SIZE] = _mh(MT_LF, FMT_LF)
+        struct.pack_into(">HHI", lf, 24, depth, per_leaf, FMT_DE)
+        struct.pack_into(">Q", lf, 32, 0)
+        pos = LEAF_HDR_SIZE
+        for j in range(per_leaf):
+            idx = k * per_leaf + j
+            d = _dirent_bytes(("f%04d" % idx).encode(), 1000 + idx,
+                              SYM_STUFFED_BLK, DT_REG)
+            if pos + len(d) > BSZ:
+                raise AssertionError("叶子 %d 放不下 %d 个条目" % (k, per_leaf))
+            lf[pos:pos + len(d)] = d
+            pos += len(d)
+        put_blk(BIGDIR_LEAF0 + k, 0, bytes(lf))
 
 
 def _selftest():
@@ -1211,10 +1787,11 @@ def _selftest():
     root = fs.inode(fs.root_block)
     assert root.is_dir and _mode_type(root.mode) == S_IFDIR
     assert root.mode_str.startswith("d"), root.mode_str
-    assert root.entries == 5, root.entries
+    assert root.entries == 10, root.entries
     ents = fs.listdir()
     names = [e.name for e in ents]
-    for want in (".", "..", "hello.txt", "中文.txt", "docs"):
+    for want in (".", "..", "hello.txt", "中文.txt", "docs", "link_stuffed",
+                 "link_block", "link_cn", "bigdir", "rindex"):
         assert want in names, (want, names)
     assert fs.listdir()[0].name == "."
     ok += 1
@@ -1269,19 +1846,25 @@ def _selftest():
     print("[7] 截断输入（0x%X 字节）抛 TruncatedError：%s  OK"
           % (len(short.data), msg))
 
-    # 8. 未实现的功能如实抛 NotImplementedError
-    assert CAPS["readlink"] is False
+    # 8. CAPS 如实标注：读不到的结构不得写成"已支持"
+    assert CAPS["readlink"] is True and CAPS["readlink_stuffed"] is True
+    assert CAPS["readlink_block"] is True
+    assert CAPS["rgrp_rindex"] is True and CAPS["dir_hashblocks"] is True
+    assert CAPS["dir_exhash_multiblock"] is True
+    # 这个机制在 GFS2 里根本不存在 —— 必须恒为 False，不能因为"读了 di_flags"
+    # 就把它标成 True
+    assert CAPS["dir_rindex_extend"] is False
+    assert CAPS["eattr"] is False and CAPS["journal"] is False
+    # 非符号链接上调用 readlink 应报错而不是静默返回
     try:
-        fs.readlink("/x")
-    except NotImplementedError as exc:
+        fs.readlink("/hello.txt")
+    except Gfs2Error as exc:
         nb = str(exc)
     else:
-        raise AssertionError("readlink 应抛 NotImplementedError")
-    for key in ("dir_linear", "dir_exhash", "extent_inline", "metatree"):
-        assert CAPS[key] is True, key
+        raise AssertionError("对普通文件调 readlink 应抛 Gfs2Error")
     ok += 1
-    print("[8] 未实现能力如实抛 NotImplementedError（readlink）：%s  OK"
-          % nb[:36])
+    print("[8] CAPS 如实标注（readlink=True / dir_rindex_extend=False），"
+          "非 symlink 调用报错：%s  OK" % nb[:30])
 
     # 9. 遍历与查找
     paths = [p for p, _ in fs.walk()]
@@ -1291,30 +1874,41 @@ def _selftest():
     ok += 1
     print("[9] walk/find：%s  OK" % paths)
 
-    # 10. 资源组
+    # 10. 资源组（rindex 优先）
+    ri = fs.rindex()
+    assert ri["found"] is True, ri["reason"]
+    assert ri["inode"] == RINDEX_BLK and ri["size"] == RINDEX_SIZE * 2
+    assert ri["count"] == 2, ri["count"]
+    assert ri["entries"][0]["ri_addr"] == 17
+    assert ri["entries"][0]["ri_data0"] == 25
+    assert ri["entries"][1]["ri_addr"] == RG2_BLK
     rgs = fs.rgrps()
-    assert len(rgs) == 1 and rgs[0]["block"] == 17, rgs
+    assert len(rgs) == 2, rgs
+    assert rgs[0]["block"] == 17 and rgs[0]["source"] == "rindex"
+    assert rgs[1]["block"] == RG2_BLK and rgs[1]["source"] == "rindex"
     rg0 = rgs[0]
     assert rg0["rg_free"] == 1000 and rg0["rg_dinodes"] == 5
     assert rg0["rg_data0"] == 25 and rg0["rg_data"] == 4000
     assert rg0["rg_bitbytes"] == 1000 and rg0["rg_blocks"] == 25 + 4000 - 17
+    assert rgs[1]["rg_free"] == 800 and rgs[1]["rg_data0"] == 4001
     assert fs.rg_of_block(18)["rgrp"] == 17, fs.rg_of_block(18)
     bmp = fs.bitmap_bytes(rg0)
     assert len(bmp) == 1000, len(bmp)
     ok += 1
-    print("[10] 资源组：block=%d free=%d dinodes=%d data0=%d bitbytes=%d "
-          "rg_blocks=%d 位图 %d B  OK"
-          % (rg0["block"], rg0["rg_free"], rg0["rg_dinodes"],
-             rg0["rg_data0"], rg0["rg_bitbytes"], rg0["rg_blocks"], len(bmp)))
+    print("[10] rindex 文件（%d 条 × %d B）：rg0=block %d free=%d data0=%d "
+          "rg_blocks=%d 位图 %d B；rg1=block %d（均由 rindex 定位，未扫描）  OK"
+          % (ri["count"], RINDEX_SIZE, rg0["block"], rg0["rg_free"],
+             rg0["rg_data0"], rg0["rg_blocks"], len(bmp), rgs[1]["block"]))
 
     # 11. inode 字段偏移抽查
     d = root.to_dict()
-    # 5 个目录项按 GFS2_DIRENT_SIZE 对齐后的总长
+    # 目录项按 GFS2_DIRENT_SIZE 对齐后的总长
     expect_size = sum((DIRENT_HDR_SIZE + len(n) + 7) & ~7 for n in
                       [b".", b"..", b"hello.txt", "中文.txt".encode("utf-8"),
-                       b"docs"])
-    assert root.size == expect_size == 256, (root.size, expect_size)
-    assert d["size"] == root.size and d["entries"] == 5
+                       b"docs", b"link_stuffed", b"link_block", b"link_cn",
+                       b"bigdir", b"rindex"])
+    assert root.size == expect_size, (root.size, expect_size)
+    assert d["size"] == root.size and d["entries"] == 10
     assert root.height == 0 and root.depth == 0
     assert root.atime == 1000 and root.mtime == 2000 and root.ctime == 3000
     assert root.nlink == 1 and root.mtime_dt.year == 1970
@@ -1323,7 +1917,7 @@ def _selftest():
     print("[11] dinode 偏移抽查：232 B，mode@40=0o40755 size@56=%d "
           "height@138 depth@146 eattr@168  OK" % root.size)
 
-    # 12. height=1 元树读文件（推断实现，合成镜像验证指针下降本身）
+    # 12. height=1 元树读文件
     big = fs.inode(27)
     assert big.height == 1, big.height
     chunk = fs.read_file(big)
@@ -1334,8 +1928,213 @@ def _selftest():
     print("[12] height=1 元树：diptrs=%d，读回 %d B，跨块偏移切片正确  OK"
           % (fs.diptrs, len(chunk)))
 
+    # 13. readlink：stuffed 内联目标
+    s_di = fs.lookup_path("/link_stuffed")
+    assert s_di.is_symlink and s_di.height == 0
+    kind, why = fs.symlink_kind(s_di)
+    assert kind == "stuffed", (kind, why)
+    tgt = fs.readlink("/link_stuffed")
+    assert tgt == LINK_TARGET.decode(), repr(tgt)
+    assert fs.readlink(s_di) == tgt and fs.readlink(s_di.block) == tgt
+    ok += 1
+    print("[13] readlink（stuffed）：/link_stuffed -> %r，判定=%s（%s）  OK"
+          % (tgt, kind, why))
+
+    # 14. readlink：中文目标（UTF-8 多字节）
+    cn_tgt = fs.readlink_path("/link_cn")
+    assert cn_tgt == LINK_TARGET_CN, repr(cn_tgt)
+    ok += 1
+    print("[14] readlink（中文目标）：/link_cn -> %r  OK" % cn_tgt)
+
+    # 15. readlink：块式目标（防御分支，真实 GFS2 不产生）
+    b_di = fs.lookup_path("/link_block")
+    assert b_di.height == 1 and b_di.size == len(LINK_LONG)
+    kind_b, why_b = fs.symlink_kind(b_di)
+    assert kind_b == "block", (kind_b, why_b)
+    tgt_b = fs.readlink("/link_block")
+    assert tgt_b.encode() == LINK_LONG, (len(tgt_b), len(LINK_LONG))
+    ok += 1
+    print("[15] readlink（块式防御分支）：/link_block -> %d B，判定=%s  OK"
+          % (len(tgt_b), kind_b))
+
+    # 16. 跨多块 EXHASH 目录：修正前只覆盖前 inptrs 个逻辑块
+    bd = fs.inode(BIGDIR_BLK)
+    scan = fs.exhash_scan(bd)
+    jbsize = BSZ - META_HDR_SIZE
+    want_blocks = (scan["bytes"] + jbsize - 1) // jbsize
+    assert scan["buckets"] == 1 << BIGDIR_DEPTH, scan["buckets"]
+    assert scan["nblocks"] == want_blocks, (scan["nblocks"], want_blocks)
+    assert len(scan["blocks"]) == want_blocks, (len(scan["blocks"]),
+                                                want_blocks)
+    assert scan["holes"] == [], scan["holes"]
+    assert scan["blocks"] == [BIGDIR_DATA0 + i for i in range(want_blocks)], \
+        scan["blocks"][:5]
+    assert scan["size_ok"] is True and scan["stuffed"] is False
+    assert scan["leaf_count"] == BIGDIR_NLEAF, scan["leaf_count"]
+    # _bmap 逐块校验
+    bad = [lb for lb in range(want_blocks)
+           if fs._bmap(bd, lb) != BIGDIR_DATA0 + lb]
+    assert bad == [], bad
+    ents = fs.listdir(BIGDIR_BLK)
+    got = set(e.name for e in ents)
+    missing = [i for i in range(1 << BIGDIR_DEPTH)
+               if ("f%04d" % i) not in got]
+    assert not missing, ("漏 %d 条" % len(missing), missing[:8])
+    ok += 1
+    print("[16] 跨块 EXHASH（depth=%d，表 %d B = %d 个 JD 块，jbsize=%d）："
+          "listdir %d/%d 条目，_bmap 错映射 0/%d，rindex_scan %d 块  OK"
+          % (BIGDIR_DEPTH, scan["bytes"], want_blocks, jbsize, len(ents),
+             1 << BIGDIR_DEPTH, want_blocks, len(scan["blocks"])))
+
+    # 17. rindex_scan / exhash_scan 一致性
+    chain = fs.rindex_scan(BIGDIR_BLK)
+    assert chain == scan["blocks"], (chain[:3], scan["blocks"][:3])
+    assert fs.rindex_scan("/bigdir") == chain
+    assert fs.rindex_scan(bd) == chain
+    # 非 EXHASH 目录应报错
+    try:
+        fs.rindex_scan(18)
+    except Gfs2Error as exc:
+        em = str(exc)
+    else:
+        raise AssertionError("非 EXHASH 目录调 rindex_scan 应抛 Gfs2Error")
+    ok += 1
+    print("[17] rindex_scan：返回 %d 块且与 exhash_scan 一致；非 EXHASH 报错"
+          "（%s）  OK" % (len(chain), em[:24]))
+
+    # 18. symlinks() 汇总
+    syms = fs.symlinks()
+    names = sorted(p for p, _t, _k in syms)
+    assert names == ["/link_block", "/link_cn", "/link_stuffed"], names
+    kinds = {p: k for p, _t, k in syms}
+    assert kinds["/link_stuffed"] == "stuffed" and kinds["/link_cn"] == "stuffed"
+    ok += 1
+    print("[18] symlinks()：%s  OK" % syms)
+
+    # 19. 跨 inptrs 的 EXHASH 表（bsize=512，depth=12，68 个 JD 块）
+    #     这是修正前真正会越界漏条目的场景：_bmap 在 level==1 时 idx=lblock，
+    #     lblock >= inptrs(61) 直接返回 0。独立小镜像，避免受本镜像几何限制。
+    r19 = _selftest_cross_inptrs()
+    ok += 1
+    print("[19] 跨 inptrs 的 EXHASH（bsize=512，depth=12）：listdir %d/%d "
+          "条目，缺 %d 条（%.2f%%），_bmap 错映射 %d/%d 块  OK"
+          % (r19["got"], r19["want"], r19["missing"],
+             100.0 * r19["missing"] / r19["want"], r19["bad_map"],
+             r19["nblocks"]))
+
+    # 20. rindex 被伪造 -> 必须退回 rg_skip/扫描
+    r20 = _selftest_rindex_fallback()
+    ok += 1
+    print("[20] 伪造 rindex（ri_addr 指向 9000/9001）-> rgrps_from_rindex 返回空，"
+          "rgrps() 退回扫描得 %d 组、首组 block=%d  OK"
+          % (r20["rgs"], r20["first"]))
+
     print("\n自检通过：%d 组断言" % ok)
     return 0
+
+
+def _selftest_rindex_fallback():
+    """rindex 被伪造/损坏时必须退回扫描，而不是把资源组表带偏。"""
+    img = bytearray(_build_image())
+    # 把 rindex 数据块里的 ri_addr 全部改指到不存在的块
+    off = RINDEX_DATA * BSZ
+    for i in range(2):
+        struct.pack_into(">Q", img, off + i * RINDEX_SIZE, 9000 + i)
+    fs = Gfs2(_MemSub(bytes(img)))
+    info = fs.rindex()
+    assert info["found"] is True and info["count"] == 2
+    assert [e["ri_addr"] for e in info["entries"]] == [9000, 9001]
+    assert fs.rgrps_from_rindex() == [], "伪造的 rindex 不应被采用"
+    rgs = fs.rgrps()
+    assert all(r.get("source") == "scan" for r in rgs), rgs
+    assert rgs and rgs[0]["block"] == 17, rgs
+    return {"rgs": len(rgs), "first": rgs[0]["block"]}
+
+
+def _selftest_cross_inptrs():
+    """bsize=512 + depth=12 的跨 inptrs 用例，返回统计（供 [19] 打印）。
+
+    表 32768 B，jbsize=488 -> 68 个 JD 块，远超 inptrs=61。修正前
+    ``_bmap`` 只映射前 61 个逻辑块，第 62..67 块（逻辑块号 61..67）全被当成
+    空洞，对应桶 3721..4095 的 375 个条目静默丢失。
+    """
+    bsz = 512
+    dev = bsz * 5200
+    jbsize = bsz - META_HDR_SIZE
+    diptrs = (bsz - DINODE_SIZE) // 8
+    inptrs = (bsz - META_HDR_SIZE) // 8
+    depth = 12
+    buckets = 1 << depth
+    nbytes = buckets * 8
+    nblocks = (nbytes + jbsize - 1) // jbsize
+    assert nblocks > inptrs, (nblocks, inptrs)
+
+    root, big, ind_a, ind_b = 130, 140, 141, 142
+    data0, leaf0 = 200, 1000
+    img = bytearray(dev)
+
+    def put(blk, off, data):
+        o = blk * bsz + off
+        img[o:o + len(data)] = data
+
+    sb = bytearray(SB_SIZE)
+    sb[0:META_HDR_SIZE] = _mh(MT_SB, FMT_SB)
+    struct.pack_into(">I", sb, 24, FMT_FS)
+    struct.pack_into(">I", sb, 28, FMT_MULTI)
+    struct.pack_into(">I", sb, 36, bsz)
+    struct.pack_into(">I", sb, 40, 9)
+    struct.pack_into(">QQ", sb, 48, 0, root)
+    struct.pack_into(">QQ", sb, 80, 0, root)
+    sb[96:160] = b"lock_nolock".ljust(64, b"\0")
+    sb[160:224] = b"c:t".ljust(64, b"\0")
+    img[SB_OFFSET:SB_OFFSET + SB_SIZE] = bytes(sb)
+    img[dev - SB_OFFSET:dev - SB_OFFSET + SB_SIZE] = bytes(sb)
+
+    body = b"".join([_dirent_bytes(b".", 0, root, DT_DIR),
+                     _dirent_bytes(b"..", 0, root, DT_DIR),
+                     _dirent_bytes(b"big", 4, big, DT_DIR)])
+    put(root, 0, _dinode_bytes(root, 0, S_IFDIR | 0o755, size=len(body),
+                               entries=3) + body)
+    put(big, 0, _dinode_bytes(big, 4, S_IFDIR | 0o755, size=nbytes, height=2,
+                              depth=depth, entries=buckets,
+                              flags=DIF_EXHASH))
+    put(big, DINODE_SIZE, struct.pack(">QQ", ind_a, ind_b))
+    put(ind_a, 0, _mh(MT_IN, FMT_IN))
+    put(ind_b, 0, _mh(MT_IN, FMT_IN))
+    put(ind_a, META_HDR_SIZE,
+        b"".join(struct.pack(">Q", data0 + i) for i in range(inptrs)))
+    put(ind_b, META_HDR_SIZE,
+        b"".join(struct.pack(">Q", data0 + inptrs + i)
+                 for i in range(nblocks - inptrs)))
+    for i in range(nblocks):
+        put(data0 + i, 0, _mh(MT_JD, FMT_JD))
+    for i in range(buckets):
+        off = i * 8
+        put(data0 + off // jbsize, META_HDR_SIZE + off % jbsize,
+            struct.pack(">Q", leaf0 + i))
+        lf = bytearray(bsz)
+        lf[0:META_HDR_SIZE] = _mh(MT_LF, FMT_LF)
+        struct.pack_into(">HHI", lf, 24, depth, 1, FMT_DE)
+        struct.pack_into(">Q", lf, 32, 0)
+        d = _dirent_bytes(("e%04d" % i).encode(), 100 + i, leaf0, DT_REG)
+        lf[LEAF_HDR_SIZE:LEAF_HDR_SIZE + len(d)] = d
+        put(leaf0 + i, 0, bytes(lf))
+
+    fs = Gfs2(_MemSub(bytes(img)))
+    assert fs.jbsize == jbsize and fs.inptrs == inptrs and fs.diptrs == diptrs
+    bd = fs.inode(big)
+    bad_map = sum(1 for lb in range(nblocks)
+                  if fs._bmap(bd, lb) != data0 + lb)
+    ents = fs.listdir(big)
+    got = set(e.name for e in ents)
+    missing = sum(1 for i in range(buckets) if ("e%04d" % i) not in got)
+    assert missing == 0, "跨 inptrs 仍漏 %d 条" % missing
+    assert bad_map == 0, "_bmap 仍错映射 %d 块" % bad_map
+    scan = fs.exhash_scan(bd)
+    assert scan["blocks"] == [data0 + i for i in range(nblocks)]
+    assert len(scan["leaves"]) == buckets
+    return {"got": len(ents), "want": buckets, "missing": missing,
+            "bad_map": bad_map, "nblocks": nblocks}
 
 
 if __name__ == "__main__":

@@ -26,7 +26,7 @@
 | ISO 9660 | ✅ | **[*]** | `iso.Iso9660`（PVD/SVD/Joliet/Rock Ridge NM，合成镜像已测） |
 | UDF 1.02–2.01 | ✅ | **[*]** | `udf`（VRS / AVDP 双锚点 / PVD·PD·LVD / FSD / FE / FID，short_ad·long_ad·embedded） |
 | AD1（FTK 逻辑镜像） | ✅ | **[~]** | **【加密算法未公开】** `ad1` 的明文路径（段发现/头/块解压/目录树）已完备；**ADCRYPT 加密体未解**——AccessData 私有方案，无公开算法描述，也没有样本可比对 |
-| DMG（Apple） | ✅ | **[*]** | `dmg`（koly/plist/mish/zlib/bzip2/LZMA；ADC·LZFSE 未实现） |
+| DMG（Apple） | ✅ | **[*]** | `dmg`（koly/plist/mish/zlib/bzip2/LZMA；**ADC 完整实现**——真实标记格式是 `b&0x80`=字面量(长 `b&0x7F`+1) / `b&0x40`=3 字节回溯(长 `b&0x3F`+4，距离 16 位大端+1) / 否则 2 字节回溯(长 `((b&0x3C)>>2)`+3，距离 `((b&3)<<8|b[1])`+1)；**注意 `0x00–0x3F` 是短回溯而不是字面量、`0xC0–0xFF` 是长 65–128 的字面量而不是结束标记、ADC 没有结束标记**（载荷用完即止）。**LZFSE：`bvx-`(raw) 与 `bvxn`(LZVN) 完整实现**（LZVN 十类 opcode 全覆盖），**`bvx1`/`bvx2`(FSE) 抛 `LzfseFseUnsupported`** 并列出缺失的 4 个部件（fse 状态表展开 / L·M·D 表织入 / 反向位流读取器 / 4 路交织主循环）；停在此处的原因是没有真实 `bvx2` 样本可验证，而未经验证的 FSE 解码器比明确报错更糟。向量全部按规范手写（含 `0xC0+65×'Z'` 专门钉住伪规范误判） |
 | Parallels PHDI | ✅ | **[*]** | `containers`（BAT 稀疏读，未分配块返回零） |
 | DiskGenius PMFX | ✅ | **[~]** | **【格式未公开】** `containers` 只做魔数识别、不解析字段；DiskGenius 未公布该容器格式 |
 | 雷电模拟器 LDBK | ✅ | **[~]** | **【格式未公开】** `containers` 只做魔数识别、不解析字段；雷电模拟器未公布该格式 |
@@ -57,7 +57,7 @@
 
 | 类型 | LovelyCarve | ESK | 模块 / 说明 |
 |---|:---:|:---:|---|
-| GPT | ✅ | **[*]** | `volume._gpt`（注意 `parse()` 有 bug） |
+| GPT | ✅ | **[*]** | `volume._gpt`：**头 CRC32 + 分区表 CRC32 双重校验**（UEFI 2.x：CRC 字段自身清零后覆盖 hsize 字节）；**主头缺失时从末 LBA 备份头恢复**；表项尺寸/项数/LBA 边界全部校验；15 个常见类型 GUID 由 `uuid.UUID(...).bytes_le` 生成（不手写十六进制）；`parse_with_notes()` 返回校验备注。自检 8 项（含两处篡改必须检出、备份恢复、非法 LBA 跳过） |
 | MBR / EBR | ✅ | **[*]** | `volume.parse` |
 | APM（Apple） | ✅ | **[*]** | `parttable.parse_apm` |
 | Amiga RDB | ✅ | **[*]** | `parttable.parse_amiga`（含校验和验证） |
@@ -77,13 +77,13 @@
 | FAT12/16/32 | ✅ | **[~]** | **【缺真实样本】** `fat` 的合成 FAT16 已测；**FAT12 / FAT32 与真实卷未验证**——代码路径都在，只差真实镜像对照 |
 | exFAT | ✅ | **[*]** | `exfat`（VBR/簇堆/0x85-0xC0-0xC1 目录项，合成镜像已测） |
 | APFS | ✅ | **[*]** | `ext/apfs_fs.py` + `apfs_map.py`（自建 omap 翻译） |
-| HFS | ✅ | **[*]** | `hfs`（MDB 解析 + 经典 HFS Catalog B 树遍历与读写；超过 3 个 extent 的 Catalog 溢出部分不跟进） |
+| HFS | ✅ | **[*]** | `hfs`（MDB 解析 + 经典 HFS Catalog B 树遍历与读写；**extents overflow 续链已打通**：键 `HFSExtentKey{u8 keyLength=7; u8 forkType; u32 fileID; u16 startBlock}`，Catalog 用 `fileID=4`/`forkType=0`，记录体 3×`{startBlock u16, blockCount u16}`，按 `startBlock` 递增排序拼接；MDB `drXTFlSize@0x82`/`drXTExtRec@0x86`/`drCTFlSize@0x92`/`drCTExtRec@0x96`）。**覆盖率实测（合成卷）**：HFS+ 深度卷 Catalog 10 段（8 内联+2 溢出）**80.0% → 100%**（可见目录项 0→3）；经典 HFS 5 段（3 内联+2 溢出）**60.0% → 100%**（目录项 3→5）；文件级 `big.dat` 1+1 段 8192B 完整读出。**顺带修掉 3 个 HFS+ 缺陷**：`_segs` 缓存被「只有内联 8 段」钉死（改为记 `_segs_id`）、`_overflow_extents` 每次全表走叶子链（改为一次建索引+排序+去重+按 `logicalSize` 裁剪）、extents 文件自身超 8 段时放弃（改为定点迭代最多 3 轮破自举，`_BTree.node()` 不再缓存空结果）。**未做**：`bvx1/bvx2` 同 DMG；**经典 HFS 目录/线程记录偏移仍与规范不符**（`createDate` 实为 @12/@16 而模块按 @14/@18；`parentID` @10 而模块按 @2）—— 只影响目录日期与目录名→CNID 映射，已写进 docstring；未在真实 HFS/HFS+ 镜像上验证（合成镜像） |
 | HFS+ / HFSX | ✅ | **[*]** | `hfs.HfsPlus`（卷头/备份卷头、Catalog B-tree、extents overflow、UTF-16BE 名） |
 | ISO 9660 | ✅ | **[*]** | `iso.Iso9660`（PVD/SVD/Joliet/Rock Ridge NM，合成镜像已测） |
 | UDF | ✅ | **[*]** | `udf`（同上） |
 | Btrfs | ✅ | **[*]** | `btrfs`（超级块 / chunk 树合并 / 目录遍历 / 读文件 / zlib） |
 | ZFS | ✅ | **[*]** | `zfs`（uberblock/blkptr/fletcher4/ZAP/目录；**SA 未解，文件精确长度与 mtime 取不到**；无真实镜像验证） |
-| XFS | ✅ | **[*]** | `xfs`（超级块/AG/inode/短格式与 dir2 目录/extent 与 **b-tree inode**，经 `xfs_bmap`；**attr fork 与 rmap 未做**） |
+| XFS | ✅ | **[*]** | `xfs`（超级块/AG/inode/短格式与 dir2 目录/extent 与 **b-tree inode**，经 `xfs_bmap`；**attr fork**：`forkoff<<3` 相对 data fork 起点（`XFS_DFORK_DSIZE/ASIZE`），短格式 `3+n+v` 紧凑无填充、v3 叶头 80B / v2 32B、`nameidx` 相对块首、local 头 3B / remote 头 9B、远程值走**属性 fork bmap** 翻译（v5 每块 56B `XARM`，`rm_bytes@8`），5000B 值跨 2 块自检；命名空间按 flags 前缀还原，`SGI_ACL_*` → `system.posix_acl_*` 并按 12B `xfs_acl_entry` 解码。**rmap**：`RMAPBT` 位 + `has_crc` 才存在；AGF `rmap_root@24`/`rmap_level@36`；块头 56B（`RMB3`）、记录 24B、键槽 40B、指针 `56+maxrecs*40+i*4`（自检用 `3696` 对拍，并按错误布局挪位要求必须失败）；`offset` 高 3 位 = attr_fork/bmbt_block/unwritten。API：`attr_fork_info/xattrs/listxattr/getxattr` + `has_rmapbt/rmap_status/rmap_records/rmap_lookup/rmap_by_inode/rmap_blocks_of_inode/rmap_summary`。**自检 18/18**。**未做**：da node 块不参与寻址、attr BTREE 格式无真实镜像验证、远程值未按 `rm_offset` 乱序重组、**CRC 一律不验**、rtrmap(`MAPR`) 不支持、合成镜像验证（未跑真实 `mkfs.xfs` 产物） |
 | ReFS | ✅ | **[*]** | `refs`（超级块 + 容器表 + 对象表 B+ 树） |
 | SquashFS v1–v4 | ✅ | **[*]** | `squashfs`（v4）+ `squashfs_v123`（v1/v2/v3 大端 119 字节超级块、MSB-first 位域、ldir/lreg、fragment、CHECK_DATA，自检 14 项；**v1 目录结构为推断**，验证靠自建 writer↔parser 互证而非真样本；非 gzip/未压缩抛 NotImplementedError） |
 | CramFS v2 | ✅ | **[*]** | `cramfs`（位域 inode、块指针表、zlib/未压缩/空洞/DIRECT_PTR） |
@@ -91,7 +91,7 @@
 | MINIFS（VxWorks MiniFS，变体 A） | ✅ | **[*]** | `minifs`（`magic[16]+flag` + 88 B 明文目录项、路径内联、LZMA prop 0x5A/0x5D） |
 | MINIFS（VxWorks MiniFS，变体 B） | ✅ | **[*]** | `minifs`（32 B 头 + ToN + 20 B 文件表 + 12 B 块表；一块多文件；名表非明文只硬解并记 notes） |
 | F2FS | ✅ | **[*]** | `f2fs`（超级块/checkpoint/NAT/SIT/inode/目录；加密只识别） |
-| EROFS | ✅ | **[*]** | `erofs`（FLAT_PLAIN/INLINE/COMPRESSED + 自实现 LZ4；CHUNK_BASED 与 LZMA/ZSTD 抛 NotImplementedError） |
+| EROFS | ✅ | **[*]** | `erofs`（FLAT_PLAIN/INLINE/COMPRESSED + 自实现 LZ4；**CHUNK_BASED 读路径已实现**：`i_u = {le16 format; le16 reserved}`（**不是 startblk**），`format` bit0-4=chunk blkbits / bit5=INDEXES(0x20) / bit6=48BIT(0x40) / bit7-15 须 0，`table_off = ALIGN(inode 末尾, unit)`，`chunknr = la>>chunkbits`，`startblk=((hi<<32)|lo)&addrmask`，`((startblk^~0)&addrmask)==0` 读零（空洞）；三种真实形态 `BITMAP/32BIT/48BIT` 各带夹具，含中间空洞与跨物理块。**LZMA 实测为 `FORMAT_RAW`**（`FORMAT_ALONE` 报 `Corrupt input data`；内核走 microLZMA，无 13B 头，lc/lp/pb=3/0/2），级联回退并报 `last_decompress_method`；补 DEFLATE(zlib −15)。**ZSTD 只做子集**：单帧 Raw/RLE、带 magic 与 magicless、多 block；Compressed block/字典/跨 frame 抛错，**补全预估 ≈700~900 行**。**自检 51 → 117 项**。**修掉两个会让真实镜像必错的 bug**：lcluster 枚举顺序（PLAIN=0/HEAD1=1/NONHEAD=2/HEAD2=3，原写反）、extent 检测位（原 `0x0400` 不存在 → 改 FULL `0x0001`，并显式拒绝 `COMPACTED_2B`/`INLINE_PCLUSTER`）。**未做**：多设备 chunk、`CHUNK_INDEX_16BIT`（**on-disk 不存在**，保留为显式不支持入口）、ZSTD Compressed block、fragment、HEAD2、`clusterofs≠0`、`z_erofs_extent`；**未在真实 `mkfs.erofs` 产物上端到端验证** |
 | QNX4 / QNX6 | ✅ | **[*]** | `retrofs`（QNX4 64 B inode / QNX6 大端 @0x2000） |
 | UBIFS v4/v5 | ✅ | **[*]** | `ubi`（顺序 LEB 扫描读文件；**未做 IDX 索引遍历**，GC 残留旧节点按 sqnum 取舍） |
 | JFFS2 | ✅ | **[*]** | `flashfs`（日志式多版本重建 + unlink 取证；RTIME/RUBIN/LZO 未实现） |
@@ -101,14 +101,17 @@
 | ReiserFS 3.5/3.6 | ✅ | **[*]** | `classicfs`（S+ 树整树遍历 + 双 key 编码） |
 | Amiga OFS/FFS | ✅ | **[*]** | `retrofs`（根块/哈希表/OFS-FFS 两种数据块） |
 | BeFS | ✅ | **[*]** | `retrofs`（超级块 @512 + inode + dirent） |
-| GFS2 | ✅ | **[*]** | `gfs2`（超级块/资源组/dinode/stuffed 与 EXHASH 目录/元树；rindex 与 readlink 未做） |
+| GFS2 | ✅ | **[*]** | `gfs2`（超级块/资源组/dinode/stuffed 与 EXHASH 目录/元树；**readlink**：`di_height==0 && !JDATA && di_size<=bsize-232` 为 stuffed（对齐 `gfs2_get_link` 的 `memcpy(b_data+232, size)`），真实 GFS2 只有 stuffed；**rindex**：master 下 `rindex` 文件，`struct gfs2_rindex` **96B** 扁平数组、无 meta header，`rgrps()` 优先 rindex、失败退回扫描（每条带 `source`）；**EXHASH 为平坦 `__be64[1<<di_depth]`**，扩容走 `dir_double_exhash()` + `dir_new_leaf()`（`lf_next` 链，上限 17）——**`GFS2_METATYPE_RIN` 不存在**（是 gfs1 拼写 `_RI`，`fs/gfs2/` 不引用），故 `CAPS["dir_rindex_extend"]=False` 并注明「无此结构，不是待做」。**修掉真 bug**：`_bmap()` radix 下降未取模（`idx = lblock // inptrs**(level-1)`），`level==1` 时越界返 0 → **`listdir` 静默漏 9.16%**（3721/4096）；按 `bmap.c::find_metapath()` 逐层取模后 **4096/4096**，`_bmap` 错映射 7/68 → 0/68。API：`readlink/readlink_path/symlinks/symlink_kind/rindex/rgrps_from_rindex/exhash_scan/rindex_scan/leaf_chain`。**自检 21 组断言**。**未做**：eattr、journal 重放、`lf_dist` 未校验、`ri_length>1` 多块位图未展开 |
 | OCFS2 | ✅ | **[*]** | `ocfs2`（超级块/链列表/extent 与 extent 块树/线性目录；索引目录抛 NotImplementedError，位图不逐位解析） |
 | NILFS2 | ✅ | **[*]** | `nilfs2`（段摘要/超级根/checkpoint/B-tree；SUFILE 语义与 ss_sumsum 强校验未做，无真实镜像验证） |
-| bcachefs | ✅ | **[*]** | `bcachefs`（超级块/字段链/成员/journal；**btree 未实现，不能列目录或读文件**，jset csum 未校验） |
+| bcachefs | ✅ | **[*]** | `bcachefs`（超级块/字段链/成员/journal；**btree 已实现——可列目录、可读文件**）。节点头 136B（`csum`16B + `magic`=`le64(uuid)^BSET_MAGIC` + `flags` + `min_key`/`max_key`(各 20B `bpos`) + 废弃 `_ptr` 8B + `bkey_format` 56B），`flags` 位域 `ID_LO[0,4)`/`LEVEL[4,8)`/`ID_HI[9,25)`/`SEQ[32,64)`，`btree_id = ID_LO\|ID_HI<<4`；`bpos` 磁盘布局 `snapshot@0/offset@4/inode@12`（比较语义是 inode→offset→snapshot）；**bkey 位流解包**：字段流从**最后一个 u64 的最高位**起、MSB→LSB，跨字向前继续，字段序 `inode→offset→snapshot→size→version_hi→version_lo`，每字段取 `bits_per_field[i]` 位后**加** `field_offset[i]`（`bits==0` 时恒等于 offset），`key_u64s == ceil((24+Σbits)/64)`；`bset` 头 24B、续接 bset 头 40B，步进按 `vstruct_sectors()`；extent 元素类型 = **首置位编号**（`__ffs`），`ptr`=0/`crc32`=1/`crc64`=2/`crc128`=3，一个 crc 作用于其后直到下一个 crc 的所有 ptr，两个 size 均**偏置 +1**；`bch_inode_v3` 字段按 varint 顺序编码，96 位时间戳后跟高 32 位 varint。csum 范围 = **跳过开头 16B** 到 `vstruct_end`（`crc32c` init=0 无 xorout；`crc32c_nonzero` 0xFFFFFFFF 双补；`crc64(_nonzero)` MSB-first ECMA-182；`xxhash64` seed=0，纯 Python 实现 4 组标准向量全过）。API：`BkeyFormat`/`Bkey`/`BtreeNode`/`Bset` + `unpack_bkey`/`decode_extent`/`parse_inode`/`parse_dirent`/`bch_csum`/`xxh64`/`varint_decode` + `Bcachefs.{btree_roots,btree_node,iter_btree,root_inode,inode,resolve,extents,listdir,stat,read_file,walk}`。**端到端自检**：合成完整镜像（sb+members+journal+5 条 `btree_root`+6 个节点+文件数据），`read_file("/hello.txt")` **543 字节逐字节等于写入数据**（extent0 裸存 + extent1 lz4 压缩两段都验），`listdir`/`walk`/level-1 下钻全通；三种损坏在 `strict=False` 记 warning、`strict=True` 抛错。**自检 78 → 207 项**。**修掉既有格式错误**：`bch_sb.flags` 实为 `flags[8]`(144..208)，原按 `flags[7]` 读并把 `flags[7]` 误标成 `write_time`（上游**无**该字段）。**明确未做（各有 `NotImplementedError` 并写明缺什么）**：zstd（标准库无解码器）、`chacha20-poly1305` csum（需两套原语+卷密钥）、inode v1 位压缩字段（仅元数据版本 <0.18）；以及加密卷、快照继承、多子卷 `DT_SUBVOL`、`bch2_str_hash` 定位（当前 `listdir` 走线性扫描，结果正确但 O(n)）、多设备、多副本重试 |
 | **exFAT（ESK 独有前置）** | ✅ | **[*]** | 见上 |
 
-> **小结**：文件系统 33 种里，ESK 已覆盖 13 种（NTFS / ext / FAT / exFAT / APFS / ISO9660 / UDF / HFS+ / XFS / SquashFS / CramFS / ROMFS / Btrfs），
-> 其余 20 种为计划项。这是最大的差距，也是后续工作的主线。
+> **小结**（按本节表格实际计数，2026-12-01 复核）：**共 34 项，`[*]` 33 项、`[~]` 1 项、`[ ]` 0 项**。
+> 唯一的 `[~]` 是 **FAT12/16/32**——代码路径完备，只缺真实卷对照（属【缺真实样本】类，随时可推进）。
+>
+> 早前版本此处写「33 种里已覆盖 13 种，其余 20 种为计划项」，与表格实际严重不符（表格早已逐项实现，
+> 只是小结没跟着更新）。本节以表格为准；小结只在表格变动时同步。
 
 ## 五、加密与快照
 
