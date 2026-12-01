@@ -19,22 +19,28 @@
 
 不实现：写操作、格式化、chkdsk。
 
-自检覆盖情况（`python mkit/fat.py`，当前 73 项，见输出末尾的 OK/FAIL 计数）
+自检覆盖情况（`python mkit/fat.py`，当前 84 项，见输出末尾的 OK/FAIL 计数）
 ----------------------------------------------------------------------
 合成卷自检覆盖 **FAT12 / FAT16 / FAT32 三条代码路径**：
 
 * FAT12 —— 1.44MB 软盘几何（512B 扇区 / 1 扇区每簇 / 2847 簇 / 9 扇区 FAT），
   重点验 **12 位表项的跨字节解包**（偶数项取低 12 位、奇数项取高 12 位）：
-  逐个对期望值验 14 个表项，其中偶数项 8 个（2/4/6/8/10/12/20/22）、
-  奇数项 6 个（3/5/7/9/11/13），含 EOC 下界 0xFF8、坏簇 0xFF7、以及
-  「相邻表项共享中间字节」的互相污染检查（5=0xABC 与 4=0xFFF 共用一个字节）。
+  ① 逐个对期望值验 14 个表项，偶数项 8 个（2/4/6/8/10/12/20/22）、
+  奇数项 6 个（3/5/7/9/11/13），含 EOC 下界 0xFF8、坏簇 0xFF7，以及
+  「相邻表项共享中间字节」的互相污染检查（5=0xABC 与 4=0xFFF 共用一个字节）；
+  ② 与**独立参考实现**交叉验证（`off=(n*3)//2`，偶数 `b[off]|((b[off+1]&0x0F)<<8)`、
+  奇数 `(b[off]>>4)|(b[off+1]<<4)`）n=2..39 共 38 项，不一致列表必须为空；
+  ③ `_put12` 写入 → 参考实现读出的闭环 8/8，避免构造器与解析器共用同一错误假设。
   另验链中途撞坏簇（24→25→0xFF7 必须停在 25）与 `_is_bad` 跨类型判定。
 * FAT16 —— 恰好 4085 簇的最小卷（4120 扇区），钉住 `clusters < 4085` 这个
   FAT12/FAT16 分界（selftest_new.py 那份 32MB FAT16 是 16343 簇，离边界很远）。
+  另有**只造引导扇区**的阈值边界组：4080/4084 → FAT12、4085/4086 → FAT16、
+  65524 → FAT16、65525 → FAT32（`Fat.__init__` 只读 0..512，无需造整盘）。
 * FAT32 —— 512B 扇区 / 1 扇区每簇 / 65530 簇（过 65525 判定阈值），
   根目录是 **非连续簇链** 2→3→5→6，验 `BPB_FATSz32` / `BPB_RootClus` /
-  `BPB_FSVer` / `BPB_FSInfo` / `BPB_BkBootSec`、FSInfo 三签名与内容、
-  高 4 位保留位屏蔽、备份引导扇区一致性。
+  `BPB_FSVer` / `BPB_FSInfo` / `BPB_BkBootSec`、FSInfo 三签名与内容
+  （含 0xFFFFFFFF「未知」语义、备份扇区）、备份引导扇区一致 / 写坏 / 缺 55AA
+  三种判定、高 4 位保留位屏蔽。
 * 部分簇（文件尾落在簇中间）、跨簇、0 字节文件、0x00 终止、0xE5 已删项
   （短名只补一个 `?`，不额外吃掉一个字符）、卷标项（11 字节标签）、
   `.`/`..`、LFN 跨项拼接（含已删文件的整组 0xE5 LFN）、
@@ -1034,6 +1040,29 @@ def _selftest(verbose=True):
     chk("FAT12 chain(20) 非连续", fs.chain(20) == [20, 22], str(fs.chain(20)))
     chk("FAT12 坏簇终止链", fs.chain(12) == [12], str(fs.chain(12)))
 
+    # ---- 12 位解包 vs 独立参考实现（不复用 fat_next 的公式）----
+    def _ref12(buf, n):
+        """FAT12 的 12 位表项：n 的起点在 (n*3)//2 字节处，偶数占低 12 位、奇数占高 12 位"""
+        off = (n * 3) // 2
+        if n & 1:
+            return (buf[off] >> 4) | (buf[off + 1] << 4)
+        return buf[off] | ((buf[off + 1] & 0x0F) << 8)
+
+    _fatbytes = img12[m12["fat_off"]:m12["fat_off"] + m12["FATSz"] * m12["BPS"]]
+    _mismatch = [(n, fs.fat_next(n)[0], _ref12(_fatbytes, n))
+                 for n in range(2, 40) if fs.fat_next(n)[0] != _ref12(_fatbytes, n)]
+    chk("FAT12 12 位解包 vs 参考实现 n=2..39", not _mismatch,
+        str(_mismatch[:3]) if _mismatch else "38 项 0 处不一致")
+
+    # _put12 写入 -> 参考实现读出，成对自证（避免构造器与解析器共用同一错误）
+    _wb = bytearray(12)                       # 8 个表项共占 12 字节
+    _wvals = [0x001, 0x002, 0x003, 0xABC, 0x555, 0xAAA, 0x000, 0xFFF]
+    for _i, _v in enumerate(_wvals):
+        _put12(_wb, _i, _v)
+    _back = [_ref12(_wb, _i) for _i in range(len(_wvals))]
+    chk("FAT12 _put12 写读闭环 8/8", _back == _wvals,
+        str([hex(x) for x in _back]))
+
     # 坏簇 0xFF7 的显式识别。
     # 说明：默认 limit 下 maxc = 簇数+2 = 2849 < 0xFF7(4087)，``while c < maxc``
     # 本来就会退出，所以这一支**在 FAT12/FAT16/FAT32 的真实簇数范围内都不可达**，
@@ -1125,6 +1154,35 @@ def _selftest(verbose=True):
         bool(mini) and f16.read_file(mini[0]) == m16["payload"],
         "%dB" % len(f16.read_file(mini[0])) if mini else "未找到")
 
+    # ---------------- B2. 类型判定阈值的边界 ----------------
+    # Fat.__init__ 只读 0..512，所以这里只造引导扇区，不必造整盘：
+    # clusters = total - (reserved 1 + nfats 2 × fat16 + root 2 扇区)。
+    def _bpb_only(clusters, fat16=16, fat32=512):
+        total = clusters + 1 + 2 * fat16 + 2
+        b = bytearray(512)
+        b[0:3] = b"\xeb\x3c\x90"
+        struct.pack_into("<H", b, 11, 512)
+        b[13] = 1
+        struct.pack_into("<H", b, 14, 1)
+        b[16] = 2
+        struct.pack_into("<H", b, 17, 32)
+        if total <= 0xFFFF:
+            struct.pack_into("<H", b, 19, total)      # TotSec16
+        else:
+            struct.pack_into("<I", b, 32, total)      # TotSec32
+        b[21] = 0xF8
+        struct.pack_into("<H", b, 22, fat16)          # 非 0：不走「FATSz16==0 → FAT32」硬判据
+        struct.pack_into("<I", b, 36, fat32)
+        struct.pack_into("<I", b, 44, 2)
+        b[510:512] = b"\x55\xaa"
+        return bytes(b) + b"\x00" * 512
+
+    for _clus, _want in ((4080, 12), (4084, 12), (4085, 16), (4086, 16),
+                         (65524, 16), (65525, 32)):
+        _got = Fat(_MemSub(_bpb_only(_clus))).type
+        chk("类型阈值 %d 簇 -> FAT%d" % (_clus, _want), _got == _want,
+            "FAT%d" % _got)
+
     # ---------------- C. FAT32 ----------------
     img32, m32 = _build_fat32()
     f2 = Fat(_MemSub(img32))
@@ -1150,6 +1208,28 @@ def _selftest(verbose=True):
         str(fsi and fsi["next_free"]))
     chk("FAT32 FSInfo 备份", (f2.fsinfo(use_backup=True) or {}).get("free_count")
         == 65530 - 12, str((f2.fsinfo(use_backup=True) or {}).get("free_count")))
+
+    # FSInfo 的「未知」语义：0xFFFFFFFF 表示未知，必须报 None 而不是 4294967295
+    _img_unk = bytearray(img32)
+    struct.pack_into("<I", _img_unk, 1 * 512 + 488, 0xFFFFFFFF)   # free_count
+    struct.pack_into("<I", _img_unk, 1 * 512 + 492, 0xFFFFFFFF)   # next_free
+    _fs_unk = Fat(_MemSub(_img_unk)).fsinfo()
+    chk("FAT32 FSInfo 0xFFFFFFFF = 未知",
+        bool(_fs_unk) and _fs_unk["free_count"] is None and _fs_unk["next_free"] is None,
+        str(_fs_unk and (_fs_unk["free_count"], _fs_unk["next_free"])))
+
+    # 备份引导扇区被写坏时必须报 False（不能永远 True）
+    _img_bad = bytearray(img32)
+    _img_bad[6 * 512 + 100] ^= 0xFF
+    chk("FAT32 备份引导扇区可判坏",
+        Fat(_MemSub(_img_bad)).backup_boot_matches() is False,
+        str(Fat(_MemSub(_img_bad)).backup_boot_matches()))
+    _img_no = bytearray(img32)
+    _img_no[6 * 512 + 510:6 * 512 + 512] = b"\x00\x00"    # 备份缺 55AA
+    chk("FAT32 备份缺 55AA 判坏",
+        Fat(_MemSub(_img_no)).backup_boot_matches() is False,
+        str(Fat(_MemSub(_img_no)).backup_boot_matches()))
+
     chk("FAT32 根目录链 2->3->5->6", f2.chain(2) == [2, 3, 5, 6], str(f2.chain(2)))
     chk("FAT32 文件链 8->9->10", f2.chain(8) == [8, 9, 10], str(f2.chain(8)))
     chk("FAT32 高 4 位屏蔽 fat_next(2)", f2.fat_next(2)[0] == 3,
