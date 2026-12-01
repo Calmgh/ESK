@@ -523,59 +523,57 @@ def _add512(a, b):
     return n.to_bytes(64, "big")
 
 
+def _stribog_bytes(data, size):
+    """一次性 Stribog：块从**消息尾部**对齐（GOST 的 M = M'||m 语义）"""
+    data = bytes(data)
+    h = b"\x00" * 64 if size == 512 else b"\x01" * 64
+    n = b"\x00" * 64
+    sigma = b"\x00" * 64
+    pos = len(data)
+    while pos >= 64:
+        m = data[pos - 64:pos]
+        h = _streebog_g(n, h, m)
+        n = _add512(n, (512).to_bytes(64, "big"))
+        sigma = _add512(sigma, m)
+        pos -= 64
+    tail = data[:pos]
+    m = b"\x00" * (63 - len(tail)) + b"\x01" + tail
+    h = _streebog_g(n, h, m)
+    n = _add512(n, (pos * 8).to_bytes(64, "big"))
+    sigma = _add512(sigma, m)
+    h = _streebog_g(b"\x00" * 64, h, n)
+    h = _streebog_g(b"\x00" * 64, h, sigma)
+    return h[:32] if size == 256 else h
+
+
 class Stribog(object):
-    """Stribog（GOST R 34.11-2012）；size = 256 或 512"""
+    """Stribog（GOST R 34.11-2012）；size = 256 或 512
+
+    注意：GOST 的 512 位块是从**消息尾部**对齐的，所以流式累积时没法边收边算，
+    这里把数据全部缓冲到 digest() 再算（PBKDF2 的消息都很短，代价可以忽略）。
+    """
 
     name = "stribog"
+    block_size = 64
 
-    __slots__ = ("_size", "_h", "_n", "_sigma", "_buf", "digest_size", "block_size")
+    __slots__ = ("_size", "_data", "digest_size")
 
     def __init__(self, data=b"", size=512):
         if size not in (256, 512):
             raise VeraCryptError("Stribog 只有 256 / 512 位，收到 %r" % (size,))
         self._size = int(size)
         self.digest_size = self._size // 8
-        self.block_size = 64
-        self._h = b"\x00" * 64 if size == 512 else b"\x01" * 64
-        self._n = b"\x00" * 64
-        self._sigma = b"\x00" * 64
-        self._buf = b""
-        if data:
-            self.update(data)
+        self._data = bytes(data)
 
     def copy(self):
-        other = Stribog.__new__(Stribog)
-        other._size = self._size
-        other.digest_size = self.digest_size
-        other.block_size = 64
-        other._h = self._h
-        other._n = self._n
-        other._sigma = self._sigma
-        other._buf = self._buf
-        return other
+        return Stribog(self._data, self._size)
 
     def update(self, data):
-        data = self._buf + bytes(data)
-        off = 0
-        while len(data) - off >= 64:
-            m = data[off:off + 64]
-            self._h = _streebog_g(self._n, self._h, m)
-            self._n = _add512(self._n, (512).to_bytes(64, "big"))
-            self._sigma = _add512(self._sigma, m)
-            off += 64
-        self._buf = data[off:]
+        self._data += bytes(data)
         return self
 
     def digest(self):
-        clone = self.copy()
-        tail = clone._buf
-        m = b"\x00" * (63 - len(tail)) + b"\x01" + tail
-        h = _streebog_g(clone._n, clone._h, m)
-        n = _add512(clone._n, (len(tail) * 8).to_bytes(64, "big"))
-        sigma = _add512(clone._sigma, m)
-        h = _streebog_g(b"\x00" * 64, h, n)
-        h = _streebog_g(b"\x00" * 64, h, sigma)
-        return h[:32] if clone._size == 256 else h
+        return _stribog_bytes(self._data, self._size)
 
     def hexdigest(self):
         return self.digest().hex()
@@ -583,7 +581,7 @@ class Stribog(object):
 
 def stribog(data, size=512):
     """Stribog 一次性哈希"""
-    return Stribog(data, size).digest()
+    return _stribog_bytes(data, 512 if size not in (256, 512) else size)
 
 
 # ---- Serpent --------------------------------------------------------------
@@ -1957,6 +1955,19 @@ if __name__ == "__main__":
         stribog(m1, 256).hex() ==
         "00557be5e584fd52a449b16b0251d05d27f94ab76cbaa6da890b59d8ef1e159d",
         stribog(m1, 256).hex()[:16] + "…")
+    # M2 是 72 字节（576 位）：跨块路径，块要从消息尾部对齐，这条必须单独验
+    m2 = bytes.fromhex("fbe2e5f0eee3c820fbeafaebef20fffbf0e1e0f0f520e0ed20e8ece0ebe5f0f2"
+                       "f120fff0eeec20f120faf2fee5e2202ce8f6f3ede220e8e6eee1e8f0f2d1202c"
+                       "e8f0f2e5e220e5d1")
+    chk("Stribog-512(M2, 72 字节跨块) RFC 6986",
+        stribog(m2, 512).hex() ==
+        "28fbc9bada033b1460642bdcddb90c3fb3e56c497ccd0f62b8a2ad4935e85f03"
+        "7613966de4ee00531ae60f3b5a47f8dae06915d5f2f194996fcabf2622e6881e",
+        stribog(m2, 512).hex()[:16] + "…")
+    chk("Stribog-256(M2, 72 字节跨块) RFC 6986",
+        stribog(m2, 256).hex() ==
+        "508f7e553c06501d749a66fc28c6cac0b005746d97537fa85d9e40904efed29d",
+        stribog(m2, 256).hex()[:16] + "…")
 
     # HMAC-PBKDF2 的公式自校：同一段代码换标准库摘要，必须与 hashlib 的 C 实现一致
     py_pbkdf2 = _pbkdf2_hmac_py(hashlib.sha512, 128, b"password", b"salt", 1000, 64)
