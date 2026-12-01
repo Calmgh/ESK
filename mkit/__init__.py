@@ -143,7 +143,7 @@ MODULE_DOC = {
     "veracrypt": "VeraCrypt / TrueCrypt 卷头解析与口令解锁（AES-XTS，PBKDF2 多 PRF）",
     "vss": "Windows VSS 卷影副本（catalog / 块描述符 / 满·范围·零三种块）",
     "bcachefs": "bcachefs（超级块/字段链/成员/journal；**btree 未实现，目录与文件读取不可用**）",
-    "efs": "Windows EFS（$EFS 属性/凭据/密钥信息；FEK 为 RSA 加密，解不出明文）",
+    "efs": "Windows EFS（$EFS/凭据/密钥信息 + FEK 的 RSA 解密链路：PKCS#1/PKCS#8 DER+PEM、PKCS#1 v1.5 去填充、AES-128/192/256×CBC/ECB/CFB128；EFS_HEADER 为 ESK profile 未验证）",
     "ocfs2": "OCFS2（超级块/链列表/extent 与 extent 块树/线性与索引目录）",
     "gguf": "GGUF 模型文件结构（元数据 KV / tensor_info / alignment；不做反量化，K-quant 类型不猜字节数）",
     "partrecover": "MBR/GPT 分区表解析、丢失分区特征扫描与分区表重建（EBR 链只解析不重建）",
